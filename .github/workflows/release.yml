@@ -54,8 +54,8 @@ jobs:
             echo
             echo "## 下载说明"
             echo
-            echo "- \\`firmware.bin\\`：Seeed XIAO SAMD21 的设备固件，供配置工具的固件页或 bossac 刷写。"
-            echo "- \\`firmware.json\\`：固件版本、协议、目标板和大小清单，通常由配置工具自动使用。"
+            echo '- `firmware.bin`：Seeed XIAO SAMD21 的设备固件，供配置工具的固件页或 bossac 刷写。'
+            echo '- `firmware.json`：固件版本、协议、目标板和大小清单，通常由配置工具自动使用。'
             echo "- 普通用户建议下载桌面配置工具 Release；工具包已经附带匹配的固件和 Windows 刷写工具。"
             echo
             echo "## 更新内容"
@@ -71,7 +71,7 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          name: maimai touch firmware ${{ github.ref_name }}
+          name: maimai touch firmware
           body_path: RELEASE_NOTES.md
           files: |
             firmware/.pio/build/seeed_xiao/firmware.bin
@@ -273,14 +273,14 @@ jobs:
             echo
             echo "| 文件 | 用途 | 运行环境 |"
             echo "| --- | --- | --- |"
-            echo "| \\`MaimaiTouchTool-win-x64-self-contained.zip\\` | Windows 配置工具，推荐普通用户使用 | 自带 .NET 9，无需另装运行时；包含匹配固件和 bossac.exe，可一键刷写 |"
-            echo "| \\`MaimaiTouchTool-win-x64-framework-dependent.zip\\` | Windows 配置工具 | 需要安装 .NET 9 Runtime；包含匹配固件和 bossac.exe |"
-            echo "| \\`MaimaiTouchTool-linux-x64-self-contained.zip\\` | Linux x64 配置工具 | 自带 .NET 9，无需另装运行时；支持配置、遥测和调参 |"
-            echo "| \\`MaimaiTouchTool-linux-x64-framework-dependent.zip\\` | Linux x64 配置工具 | 需要安装 .NET 9 Runtime；支持配置、遥测和调参 |"
+            echo '| `MaimaiTouchTool-win-x64-self-contained.zip` | Windows 配置工具，推荐普通用户使用 | 自带 .NET 9，无需另装运行时；包含匹配固件和 bossac.exe，可一键刷写 |'
+            echo '| `MaimaiTouchTool-win-x64-framework-dependent.zip` | Windows 配置工具 | 需要安装 .NET 9 Runtime；包含匹配固件和 bossac.exe |'
+            echo '| `MaimaiTouchTool-linux-x64-self-contained.zip` | Linux x64 配置工具 | 自带 .NET 9，无需另装运行时；支持配置、遥测和调参 |'
+            echo '| `MaimaiTouchTool-linux-x64-framework-dependent.zip` | Linux x64 配置工具 | 需要安装 .NET 9 Runtime；支持配置、遥测和调参 |'
             echo
-            echo "Windows 版本内置固件刷写流程。Linux 版本当前不包含 Windows bossac，也不提供自动刷写；Linux 用户请使用 Linux 版 bossac 和 [firmware-v${version}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${firmware_tag}) 中的 \\`firmware.bin\\` 手动刷写。"
+            echo "Windows 版本内置固件刷写流程。Linux 版本当前不包含 Windows bossac，也不提供自动刷写；Linux 用户请使用 Linux 版 bossac 和 [firmware-v${version}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${firmware_tag}) 中的 "'`firmware.bin`'" 手动刷写。"
             echo
-            echo "每个配置工具包都包含与本次工具 Release 匹配的 \\`firmware.bin\\` 和 \\`firmware.json\\`；普通用户不需要单独下载固件 Release。"
+            echo '每个配置工具包都包含与本次工具 Release 匹配的 `firmware.bin` 和 `firmware.json`；普通用户不需要单独下载固件 Release。'
             echo
             echo "## 更新内容"
             echo
@@ -292,10 +292,17 @@ jobs:
             git shortlog -sne --no-merges "$range"
           } > RELEASE_NOTES.md
 
+      - name: Remove stale Windows asset names
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete-asset "$GITHUB_REF_NAME" MaimaiTouchTool-win-x64.zip --yes || true
+          gh release delete-asset "$GITHUB_REF_NAME" MaimaiTouchTool-win-x64-selfcontained.zip --yes || true
+
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          name: maimai touch configuration tool ${{ github.ref_name }}
+          name: maimai touch configuration tool
           body_path: RELEASE_NOTES.md
           files: artifacts/*.zip
           fail_on_unmatched_files: true
