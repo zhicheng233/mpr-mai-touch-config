@@ -100,6 +100,7 @@ public sealed class GuidedCalibrationSession
     public uint CurrentTimestampMs => lastTimestampMs;
     public bool CanFinishCurrentKeyEarly => allowRawRecovery && Phase == GuidedPhase.Measuring &&
         CompletedRepeats >= 3 && RepeatState != GuidedRepeatState.Pressed;
+    public IReadOnlyList<TargetKey> Targets => targets;
     public IReadOnlyList<GuidedKeyInput> Inputs => inputs;
     public ulong IdleTouchedBits => idleTouchedBits;
     public bool BaselineRetrying { get; private set; }

@@ -82,7 +82,7 @@ dotnet test
 dotnet publish MaimaiTouchTool/MaimaiTouchTool.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true
 ```
 产物输出至：`MaimaiTouchTool/bin/Release/net9.0/win-x64/publish/MaimaiTouchTool.exe`。
-# 实验性防卡键补偿（固件 0.3.0 / 协议 1.2）
+# 实验性防卡键补偿（固件 0.1.0 / 协议 1.2）
 
 配置页最底部提供「实验性功能」总开关：默认关闭，开启后展开「实验性防卡键补偿」设置，可选择「仅观察」或「启用补偿」，并勾选参与按键。
 更改设置后点应用；关闭总开关会停用补偿并收起设置，也需应用到设备。再次开启默认进入「仅观察」。保存仅保存模式与选键，运行时阈值仅在 RAM 中。

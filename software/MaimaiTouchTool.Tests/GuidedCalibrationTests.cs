@@ -816,4 +816,59 @@ public sealed class GuidedCalibrationTests
             await Task.Delay(10);
         }
     }
+
+    [Fact]
+    public void SingleKeyFailureDoesNotCascadeOverflowToOtherKeysOnSameBoard()
+    {
+        var config = Config(baseThreshold: 20);
+        var inputs = Enumerable.Range(0, 12).Select(i => i == 11
+            ? Key(i, depth: 20, noise: 15)
+            : Key(i, depth: 400)).ToArray();
+
+        var result = GuidedCalibrationAlgorithm.Compute(inputs, config, 0.5);
+
+        Assert.Equal(GuidedKeyStatus.InsufficientDepth, result.Keys[11].Status);
+        for (var i = 0; i < 11; i++)
+        {
+            Assert.Equal(GuidedKeyStatus.Measured, result.Keys[i].Status);
+            Assert.InRange(result.Keys[i].KeyThreshold, result.Keys[i].SafeLower, result.Keys[i].SafeUpper);
+        }
+
+        var adopted = GuidedCalibrationAlgorithm.Apply(result, config, k => k.KeyIndex < 11, _ => true);
+        for (var i = 0; i < 11; i++)
+        {
+            Assert.Equal(result.Keys[i].KeyThreshold, Threshold(adopted, i));
+        }
+    }
+
+    [Fact]
+    public void SupportsPerKeyResponsePreference()
+    {
+        var config = Config(baseThreshold: 50);
+        var inputs = new[] { Key(0, depth: 200), Key(1, depth: 200) };
+        var result = GuidedCalibrationAlgorithm.Compute(inputs, config, keyIndex => keyIndex == 0 ? 0.2 : 0.8);
+
+        Assert.Equal(GuidedKeyStatus.Measured, result.Keys[0].Status);
+        Assert.Equal(GuidedKeyStatus.Measured, result.Keys[1].Status);
+        Assert.True(result.Keys[0].KeyThreshold < result.Keys[1].KeyThreshold);
+        Assert.Equal(40, result.Keys[0].KeyThreshold);
+        Assert.Equal(160, result.Keys[1].KeyThreshold);
+    }
+
+    [Fact]
+    public void KeyPreviewTriggerPercentChangeRecomputesThreshold()
+    {
+        var config = Config(baseThreshold: 50);
+        var inputs = new[] { Key(0, depth: 200) };
+        var result = GuidedCalibrationAlgorithm.Compute(inputs, config, 0.5);
+        Assert.Equal(100, result.Keys[0].KeyThreshold);
+
+        var preview = new GuidedKeyPreview(result.Keys[0], 50);
+        var fired = false;
+        preview.TriggerPercentChanged += _ => { fired = true; };
+        preview.TriggerPercent = 30;
+
+        Assert.True(fired);
+        Assert.Equal(30, preview.TriggerPercent);
+    }
 }

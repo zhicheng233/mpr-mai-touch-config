@@ -371,11 +371,10 @@ across host ports.
 Bytes 2..4 are a semantic version of the firmware build, not of the protocol.
 Its single source is `firmware/src/version.h`; `firmware/extra_script.py`
 regenerates `firmware.json` from that header on every build so the tool can
-show "what is ready to flash" without a second hand-maintained number. Firmware
-0.2.0 is the first build that reports a version different from 0.1.0 while also
-setting capability bit 4: 0.1.0 was reused for both the mapping-less firmware
-and the one that added mapping, so the version alone could never distinguish
-them.
+show "what is ready to flash" without a second hand-maintained number. The current
+release reports firmware version 0.1.0. Optional features are identified by capability
+bits rather than by semantic version alone: configurable mapping is bit 4 and
+experimental compensation is bit 5.
 
 The protocol-1.1 capability bits add bit 4, which means the firmware supports
 the configurable key mapping: config schema 2, the 93-byte config blob, and
@@ -577,7 +576,7 @@ bit for key `i` is `i` as defined in section 4.1. For example, A1 is
 `01 00 00 00 00`, E8 is `00 00 00 00 02`, and all 34 keys are
 `FF FF FF FF 03`.
 
-#### 5.5.1 Experimental compensation behavior (firmware 0.3.0)
+#### 5.5.1 Experimental compensation behavior (firmware 0.1.0)
 
 This is a heuristic, not proof of physical release. A long hold with rapid changes
 in contact area can still resemble separate touches. Default off.

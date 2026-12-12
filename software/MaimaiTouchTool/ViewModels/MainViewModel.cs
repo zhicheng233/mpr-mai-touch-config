@@ -284,12 +284,61 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     // ---- 引导式强力调整 ----
     public ObservableCollection<GuidedBoardPreview> GuidedBoards { get; } = [];
     public ObservableCollection<GuidedKeyPreview> GuidedKeys { get; } = [];
+    private readonly Dictionary<int, int> keyTriggerPercents = [];
+
+    public int GetKeyTriggerPercent(int keyIndex) =>
+        keyTriggerPercents.TryGetValue(keyIndex, out var p) ? p : guidedTriggerPercent;
+
+    public void SetKeyTriggerPercent(int keyIndex, int percent)
+    {
+        keyTriggerPercents[keyIndex] = Math.Clamp(percent, 20, 90);
+        if (guidedSession?.CurrentTarget?.KeyIndex == keyIndex)
+        {
+            OnPropertyChanged(nameof(CurrentKeyTriggerPercent));
+        }
+        if (guidedResult is not null && !IsGuidedRunning)
+        {
+            RecomputeGuidedResult();
+        }
+    }
+
+    public double GetKeyTriggerRatio(int keyIndex) => GetKeyTriggerPercent(keyIndex) / 100.0;
+
     public int GuidedTriggerPercent
     {
         get => guidedTriggerPercent;
-        set { guidedTriggerPercent = Math.Clamp(value, 20, 90); OnPropertyChanged(); OnPropertyChanged(nameof(GuidedTriggerRatio)); }
+        set
+        {
+            guidedTriggerPercent = Math.Clamp(value, 20, 90);
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(GuidedTriggerRatio));
+            OnPropertyChanged(nameof(CurrentKeyTriggerPercent));
+            if (guidedResult is not null && !IsGuidedRunning)
+            {
+                RecomputeGuidedResult();
+            }
+        }
     }
     public double GuidedTriggerRatio => GuidedTriggerPercent / 100.0;
+    public string CurrentKeyLabel => guidedSession?.CurrentTarget?.Label ?? string.Empty;
+    public bool HasCurrentKey => guidedSession?.CurrentTarget is not null;
+    public int CurrentKeyTriggerPercent
+    {
+        get => guidedSession?.CurrentTarget is { } t ? GetKeyTriggerPercent(t.KeyIndex) : guidedTriggerPercent;
+        set
+        {
+            var clamped = Math.Clamp(value, 20, 90);
+            if (guidedSession?.CurrentTarget is { } t)
+            {
+                SetKeyTriggerPercent(t.KeyIndex, clamped);
+            }
+            else
+            {
+                GuidedTriggerPercent = clamped;
+            }
+            OnPropertyChanged();
+        }
+    }
     public bool IsGuidedRunning => guidedCancellation is not null || guidedSession is not null;
     public bool ShowGuidedIntro => !IsGuidedRunning && guidedResult is null && guidedTrial is null;
     public bool HasGuidedResult => guidedResult is not null;
@@ -1153,6 +1202,9 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         GuidedKeyProgress = session.KeyProgress;
         GuidedLiveDepth = session.LiveDepth;
         GuidedStepLabel = DescribeGuidedStep(session);
+        OnPropertyChanged(nameof(CurrentKeyLabel));
+        OnPropertyChanged(nameof(HasCurrentKey));
+        OnPropertyChanged(nameof(CurrentKeyTriggerPercent));
         (SkipGuidedKeyCommand as RelayCommand)?.Refresh();
         (FinishGuidedKeyCommand as RelayCommand)?.Refresh();
         if (session.IsComplete) _ = CompleteGuidedAsync();
@@ -1189,7 +1241,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
             if (session.Fault is not null) { await FailGuidedCaptureAsync(Localizer.Instance[session.Fault]); return; }
             if (guidedVerifying)
             {
-                guidedVerification = GuidedVerificationReport.From(guidedScope, session);
+                guidedVerification = GuidedVerificationReport.From(session.Targets, session);
                 var falseTouches = session.Inputs.Aggregate(session.IdleTouchedBits, (bits, input) => bits | input.UnexpectedTouchBits);
                 foreach (var input in guidedMeasurements.Values.ToArray())
                 {
@@ -1221,7 +1273,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
                         MaximumThreshold = old?.MaximumThreshold ?? 508
                     };
                 }
-                guidedResult = GuidedCalibrationAlgorithm.Compute(guidedMeasurements.Values.OrderBy(i => i.KeyIndex).ToArray(), guidedSource!, GuidedTriggerRatio);
+                guidedResult = GuidedCalibrationAlgorithm.Compute(guidedMeasurements.Values.OrderBy(i => i.KeyIndex).ToArray(), guidedSource!, GetKeyTriggerRatio);
                 PublishGuidedResult();
             }
         }
@@ -1248,13 +1300,17 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     {
         var selectedKeys = GuidedKeys.Where(k => k.Adopt).Select(k => k.Outcome.KeyIndex).ToHashSet();
         var selectedBoards = GuidedBoards.Where(b => b.Adopt).Select(b => b.Index).ToHashSet();
-        var preserveSelection = guidedVerifying && GuidedKeys.Count > 0;
+        var preserveSelection = (guidedVerifying || GuidedKeys.Count > 0);
         GuidedBoards.Clear(); GuidedKeys.Clear();
         foreach (var board in guidedResult!.Boards)
             GuidedBoards.Add(new GuidedBoardPreview(board) { Adopt = !preserveSelection || selectedBoards.Contains(board.BoardIndex) });
         foreach (var key in guidedResult.Keys)
         {
-            var preview = new GuidedKeyPreview(key);
+            var preview = new GuidedKeyPreview(key, GetKeyTriggerPercent(key.KeyIndex));
+            preview.TriggerPercentChanged += p =>
+            {
+                SetKeyTriggerPercent(p.Outcome.KeyIndex, p.TriggerPercent);
+            };
             if (preserveSelection) preview.Adopt = selectedKeys.Contains(key.KeyIndex);
             var verification = guidedVerification?.Keys.FirstOrDefault(k => k.KeyIndex == key.KeyIndex);
             if (verification is not null) preview.VerificationReason = verification.ReasonKey;
@@ -1267,6 +1323,30 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         GuidedStepLabel = Localizer.Instance["Guided.Done"];
         RefreshCommands();
         Telemetry.RecordEvent(failed > 0 ? "WARN" : "INFO", Localizer.Instance["Guided.LogPrefix"] + " " + GuidedHeadline);
+    }
+
+    private void RecomputeGuidedResult()
+    {
+        if (guidedSource is null || guidedMeasurements.Count == 0) return;
+        guidedResult = GuidedCalibrationAlgorithm.Compute(
+            guidedMeasurements.Values.OrderBy(i => i.KeyIndex).ToArray(),
+            guidedSource,
+            GetKeyTriggerRatio);
+
+        foreach (var board in guidedResult.Boards)
+        {
+            var preview = GuidedBoards.FirstOrDefault(b => b.Index == board.BoardIndex);
+            preview?.UpdateOutcome(board);
+        }
+        foreach (var key in guidedResult.Keys)
+        {
+            var preview = GuidedKeys.FirstOrDefault(k => k.Outcome.KeyIndex == key.KeyIndex);
+            preview?.UpdateOutcome(key);
+        }
+        var measured = guidedResult.MeasuredCount;
+        var failed = guidedResult.FailedCount;
+        GuidedHeadline = string.Format(Localizer.Instance["Guided.Headline"], measured, guidedResult.Keys.Count, failed);
+        OnPropertyChanged(nameof(GuidedHeadline));
     }
 
     private void SkipGuidedKey()
@@ -1322,6 +1402,9 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         GuidedHeadline = null;
         GuidedStepLabel = string.Empty;
         OnPropertyChanged(nameof(GuidedHeadline));
+        OnPropertyChanged(nameof(CurrentKeyLabel));
+        OnPropertyChanged(nameof(HasCurrentKey));
+        OnPropertyChanged(nameof(CurrentKeyTriggerPercent));
         RefreshCommands();
     }
 
