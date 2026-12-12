@@ -63,7 +63,7 @@ public sealed partial class MainViewModel
             if (keys.Count == 0) throw new InvalidOperationException(Localizer.Instance["Guided.NoTargets"]);
             var candidate = GuidedCalibrationAlgorithm.Apply(guidedResult, guidedSource,
                 key => keys.Contains(key.KeyIndex), board => boards.Contains(board.BoardIndex));
-            foreach (var target in guidedScope)
+            foreach (var target in guidedScope.Where(t => keys.Contains(t.KeyIndex)))
             {
                 var board = candidate.Boards[target.Board];
                 var threshold = board.BaseThreshold + board.SensOffset + candidate.ElectrodeOffsets[target.KeyIndex];
@@ -75,7 +75,8 @@ public sealed partial class MainViewModel
             guidedTrialPort = SelectedPort;
             applied = await guidedTrial.ApplyAsync(candidate);
             UpdateGuidedEditor();
-            StartGuidedCapture(guidedScope, verification: true);
+            var verifyTargets = guidedScope.Where(t => keys.Contains(t.KeyIndex)).ToList();
+            StartGuidedCapture(verifyTargets, verification: true);
         }
         catch (Exception ex)
         {

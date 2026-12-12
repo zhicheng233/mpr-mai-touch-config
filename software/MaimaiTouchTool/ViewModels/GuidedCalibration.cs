@@ -72,6 +72,7 @@ public sealed record GuidedKeyOutcome(
     public double IdleDrift { get; init; }
     public GuidedSafetyLimits? SafetyLimits { get; init; }
     public double? CenterFilteredNoiseSpan { get; init; }
+    public double TriggerRatio { get; init; } = GuidedCalibrationAlgorithm.DefaultTriggerRatio;
 }
 
 /// <summary>Independent, quantized constraints so a failed interval is explainable.</summary>
@@ -165,11 +166,16 @@ public static class GuidedCalibrationAlgorithm
     public static GuidedCalibrationResult Compute(
         IReadOnlyList<GuidedKeyInput> inputs,
         ConfigBlob current,
-        double triggerRatio)
+        double triggerRatio) => Compute(inputs, current, _ => triggerRatio);
+
+    public static GuidedCalibrationResult Compute(
+        IReadOnlyList<GuidedKeyInput> inputs,
+        ConfigBlob current,
+        Func<int, double> getTriggerRatio)
     {
         ArgumentNullException.ThrowIfNull(inputs);
         ArgumentNullException.ThrowIfNull(current);
-        var ratio = Math.Clamp(triggerRatio, MinTriggerRatio, MaxTriggerRatio);
+        ArgumentNullException.ThrowIfNull(getTriggerRatio);
 
         if (inputs.Any(i => i.KeyIndex < 0 || i.KeyIndex >= 34 || i.Board < 0 || i.Board >= current.Boards.Length ||
                 i.Channel != KeyMapping.ChannelIndexOf(current.Mapping[i.KeyIndex]) || i.Board != i.Channel / 12))
@@ -179,14 +185,15 @@ public static class GuidedCalibrationAlgorithm
         var lower = new int[inputs.Count];
         var upper = new int[inputs.Count];
         var ideal = new double[inputs.Count];
+        var ratios = new double[inputs.Count];
         var thresholds = new int[inputs.Count];
         var statuses = new GuidedKeyStatus[inputs.Count];
         var limits = new GuidedSafetyLimits[inputs.Count];
         for (var i = 0; i < inputs.Count; i++)
         {
             var input = inputs[i];
-            // Release must clear both idle noise and the measured post-touch residual, not merely
-            // be nonzero. A negative idle bias must never permit a zero hardware release threshold.
+            var ratio = Math.Clamp(getTriggerRatio(input.KeyIndex), MinTriggerRatio, MaxTriggerRatio);
+            ratios[i] = ratio;
             limits[i] = SafetyLimitsFor(input);
             lower[i] = limits[i].Lower;
             upper[i] = limits[i].Upper;
@@ -203,17 +210,53 @@ public static class GuidedCalibrationAlgorithm
         {
             var old = current.Boards[board];
             var indices = Enumerable.Range(0, inputs.Count).Where(i => inputs[i].Board == board && statuses[i] == GuidedKeyStatus.Measured).ToArray();
-            var mappedCount = current.Mapping.Count(p => KeyMapping.BoardOf(p) == board);
+            var mappedKeys = current.Mapping
+                .Select((p, idx) => (KeyIndex: idx, Board: KeyMapping.BoardOf(p)))
+                .Where(x => x.Board == board)
+                .Select(x => x.KeyIndex)
+                .ToArray();
+            var mappedCount = mappedKeys.Length;
             var oldBase = old.BaseThreshold + old.SensOffset;
             var chosenBase = oldBase;
-            // Rebalance only complete boards. A subset must not move unmeasured/failed keys.
             var complete = indices.Length > 0 && indices.Length == mappedCount;
-            var bases = complete ? Enumerable.Range(1 + MinSensOffset, 255 + MaxSensOffset - (1 + MinSensOffset) + 1) : [oldBase];
+            var allBases = Enumerable.Range(1 + MinSensOffset, 255 + MaxSensOffset - (1 + MinSensOffset) + 1);
+
+            // If not all keys are measured, check if oldBase is feasible for all measured keys
+            var oldBaseFeasible = false;
+            if (!complete && indices.Length > 0)
+            {
+                oldBaseFeasible = true;
+                foreach (var i in indices)
+                {
+                    var lo = Math.Max(lower[i], QuantizeUp(oldBase + MinElectrodeOffset));
+                    var hi = Math.Min(upper[i], (int)Math.Floor((oldBase + MaxElectrodeOffset) / 4.0) * 4);
+                    if (lo > hi) { oldBaseFeasible = false; break; }
+                }
+            }
+
+            // Prefer keeping oldBase if feasible when incomplete, so unmeasured keys do not move.
+            // If oldBase cannot accommodate measured keys, search all candidates to rescue measured keys!
+            var candidateBases = (!complete && oldBaseFeasible) ? [oldBase] : allBases;
+            var unmeasuredKeys = mappedKeys.Where(k => !indices.Any(idx => inputs[idx].KeyIndex == k)).ToArray();
             var bestCost = double.PositiveInfinity;
-            var median = GuidedStatistics.Quantile(indices.Select(i => ideal[i]), 0.5);
-            foreach (var candidateBase in bases)
+            var median = indices.Length > 0 ? GuidedStatistics.Quantile(indices.Select(i => ideal[i]), 0.5) : oldBase;
+
+            foreach (var candidateBase in candidateBases)
             {
                 var cost = 0.01 * Math.Pow(candidateBase - median, 2);
+                if (!complete)
+                {
+                    cost += 0.1 * Math.Pow(candidateBase - oldBase, 2);
+                    foreach (var u in unmeasuredKeys)
+                    {
+                        var origThreshold = oldBase + KeyOffsetFor(current, u);
+                        var requiredOffset = origThreshold - candidateBase;
+                        if (requiredOffset < MinElectrodeOffset)
+                            cost += 100.0 * Math.Pow(MinElectrodeOffset - requiredOffset, 2);
+                        else if (requiredOffset > MaxElectrodeOffset)
+                            cost += 100.0 * Math.Pow(requiredOffset - MaxElectrodeOffset, 2);
+                    }
+                }
                 foreach (var i in indices)
                 {
                     var lo = Math.Max(lower[i], QuantizeUp(candidateBase + MinElectrodeOffset));
@@ -229,7 +272,7 @@ public static class GuidedCalibrationAlgorithm
             {
                 var lo = Math.Max(lower[i], QuantizeUp(chosenBase + MinElectrodeOffset));
                 var hi = Math.Min(upper[i], (int)Math.Floor((chosenBase + MaxElectrodeOffset) / 4.0) * 4);
-                if (lo > hi || (complete && double.IsPositiveInfinity(bestCost))) statuses[i] = GuidedKeyStatus.Overflow;
+                if (lo > hi || double.IsPositiveInfinity(bestCost)) statuses[i] = GuidedKeyStatus.Overflow;
                 else thresholds[i] = Math.Clamp(RoundToQuantum((int)Math.Round(ideal[i])), lo, hi);
             }
             var newBase = chosenBase == oldBase ? old.BaseThreshold : Math.Clamp(chosenBase, 1, 255);
@@ -253,9 +296,10 @@ public static class GuidedCalibrationAlgorithm
              HadStuckRelease = input.IdleTouched || input.ReleaseStuck,
                 IdleTouched = input.IdleTouched, IdleTransient = input.IdleTransient, IdleDrift = input.IdleDrift,
                 SafetyLimits = limits[i],
-                CenterFilteredNoiseSpan = input.UsesCenterProfile ? input.FilteredNoiseSpan : null });
+                CenterFilteredNoiseSpan = input.UsesCenterProfile ? input.FilteredNoiseSpan : null,
+                TriggerRatio = ratios[i] });
         }
-        return new(keyOutcomes, boardOutcomes, ratio, keyOutcomes.Any(k => k.Status != GuidedKeyStatus.Measured));
+        return new(keyOutcomes, boardOutcomes, inputs.Count > 0 ? ratios.Average() : DefaultTriggerRatio, keyOutcomes.Any(k => k.Status != GuidedKeyStatus.Measured));
     }
 
     private static int QuantizeUp(double value) => (int)Math.Ceiling(value / StepQuantum) * StepQuantum;
@@ -317,7 +361,11 @@ public static class GuidedCalibrationAlgorithm
                     throw new InvalidOperationException(Localizer.Instance["Guided.UnsafeRelease"]);
                 var relative = target - boards[board].BaseThreshold - boards[board].SensOffset;
                 if (relative is < MinElectrodeOffset or > MaxElectrodeOffset)
-                    throw new InvalidOperationException(Localizer.Instance["Guided.SelectionRange"]);
+                {
+                    if (selected || (outcome is not null && outcome.Status == GuidedKeyStatus.Measured))
+                        throw new InvalidOperationException(Localizer.Instance["Guided.SelectionRange"]);
+                    relative = Math.Clamp(relative, MinElectrodeOffset, MaxElectrodeOffset);
+                }
                 offsets[keyIndex] = (sbyte)relative;
             }
         return new ConfigBlob(boards, offsets, KeyMapping.Clone(current.Mapping), current.CompensationMode, current.CompensationKeys);
@@ -344,7 +392,13 @@ public sealed class GuidedBoardPreview : NotifyModel
         Index = outcome.BoardIndex;
         Localizer.Instance.LanguageChanged += (_, _) => { OnPropertyChanged(nameof(Label)); OnPropertyChanged(nameof(Detail)); };
     }
-    public GuidedBoardOutcome Outcome { get; }
+    public GuidedBoardOutcome Outcome { get; private set; }
+    public void UpdateOutcome(GuidedBoardOutcome outcome)
+    {
+        Outcome = outcome;
+        OnPropertyChanged(nameof(Outcome));
+        OnPropertyChanged(nameof(Detail));
+    }
     public int Index { get; }
     public bool Adopt { get => adopt; set { adopt = value; OnPropertyChanged(); } }
     public string Label => string.Format(Localizer.Instance["Config.BoardN"], Index);
@@ -365,14 +419,40 @@ public sealed class GuidedBoardPreview : NotifyModel
 public sealed class GuidedKeyPreview : NotifyModel
 {
     private bool adopt = true;
+    private int triggerPercent;
     public string? VerificationReason { get; set; }
-    public GuidedKeyPreview(GuidedKeyOutcome outcome)
+    public event Action<GuidedKeyPreview>? TriggerPercentChanged;
+
+    public GuidedKeyPreview(GuidedKeyOutcome outcome, int triggerPercent = 50)
     {
         Outcome = outcome;
+        this.triggerPercent = triggerPercent;
         if (outcome.Status != GuidedKeyStatus.Measured) adopt = false;
         Localizer.Instance.LanguageChanged += (_, _) => { OnPropertyChanged(nameof(Detail)); OnPropertyChanged(nameof(SafetyDetail)); OnPropertyChanged(nameof(StatusLabel)); OnPropertyChanged(nameof(ThresholdLabel)); };
     }
-    public GuidedKeyOutcome Outcome { get; }
+    public GuidedKeyOutcome Outcome { get; private set; }
+    public void UpdateOutcome(GuidedKeyOutcome outcome)
+    {
+        Outcome = outcome;
+        OnPropertyChanged(nameof(Outcome));
+        OnPropertyChanged(nameof(ThresholdLabel));
+        OnPropertyChanged(nameof(DepthLabel));
+        OnPropertyChanged(nameof(Detail));
+        OnPropertyChanged(nameof(SafetyDetail));
+        OnPropertyChanged(nameof(StatusLabel));
+    }
+    public int TriggerPercent
+    {
+        get => triggerPercent;
+        set
+        {
+            var clamped = Math.Clamp(value, 20, 90);
+            if (triggerPercent == clamped) return;
+            triggerPercent = clamped;
+            OnPropertyChanged();
+            TriggerPercentChanged?.Invoke(this);
+        }
+    }
     public bool Adopt
     {
         get => adopt;

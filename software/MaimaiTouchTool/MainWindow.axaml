@@ -446,6 +446,11 @@
                 <TextBlock Text="{Binding GuidedStepLabel}" TextWrapping="Wrap" FontWeight="SemiBold"/>
                 <ProgressBar Minimum="0" Maximum="1" Value="{Binding GuidedProgress}" Height="8"/>
                 <ProgressBar Minimum="0" Maximum="1" Value="{Binding GuidedKeyProgress}" Height="4" Foreground="{DynamicResource AccentGoldBrush}"/>
+                <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="10" VerticalAlignment="Center" IsVisible="{Binding HasCurrentKey}">
+                  <TextBlock VerticalAlignment="Center" Text="{DynamicResource Guided.CurrentKeyTriggerRatio}"/>
+                  <TextBox Grid.Column="1" Classes="pill-editor" Text="{Binding CurrentKeyTriggerPercent, Converter={StaticResource SafeIntConverter}, UpdateSourceTrigger=PropertyChanged}" ToolTip.Tip="{DynamicResource Guided.TriggerRatioTip}"/>
+                  <Slider Grid.Column="2" Minimum="20" Maximum="90" Value="{Binding CurrentKeyTriggerPercent}" VerticalAlignment="Center"/>
+                </Grid>
                 <StackPanel Orientation="Horizontal" Spacing="8">
                   <Button Command="{Binding SkipGuidedKeyCommand}" Content="{DynamicResource Guided.SkipKey}"/>
                   <Button Command="{Binding FinishGuidedKeyCommand}" Content="{DynamicResource Guided.FinishKey}"/>
@@ -459,10 +464,14 @@
                 <ItemsControl ItemsSource="{Binding GuidedKeys}" IsEnabled="{Binding CanEditGuidedSelection}">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate>
-                      <Grid ColumnDefinitions="80,120,*" ColumnSpacing="10" Margin="0,2">
+                      <Grid ColumnDefinitions="70,110,100,*" ColumnSpacing="10" Margin="0,2">
                         <CheckBox IsChecked="{Binding Adopt}" Content="{Binding Label}"/>
-                        <TextBlock Grid.Column="1" VerticalAlignment="Center" Text="{Binding ThresholdLabel}"/>
-                        <TextBlock Grid.Column="2" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Text="{Binding StatusLabel}"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                          <TextBlock VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Text="{DynamicResource Guided.KeyTriggerRatio}"/>
+                          <TextBox Classes="pill-editor" Width="44" Text="{Binding TriggerPercent, Converter={StaticResource SafeIntConverter}, UpdateSourceTrigger=PropertyChanged}" ToolTip.Tip="{DynamicResource Guided.TriggerRatioTip}"/>
+                        </StackPanel>
+                        <TextBlock Grid.Column="2" VerticalAlignment="Center" Text="{Binding ThresholdLabel}"/>
+                        <TextBlock Grid.Column="3" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Text="{Binding StatusLabel}"/>
                       </Grid>
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
@@ -508,8 +517,8 @@
 
           <Expander x:Name="CalibrationAdvanced" Header="{DynamicResource Guided.Advanced}" IsExpanded="False">
             <StackPanel Spacing="8">
-              <Grid ColumnDefinitions="Auto,Auto" ColumnSpacing="10" IsEnabled="{Binding CanEditGuidedSelection}">
-                <TextBlock VerticalAlignment="Center" Text="{DynamicResource Guided.TriggerRatio}"/>
+              <Grid ColumnDefinitions="Auto,Auto" ColumnSpacing="10">
+                <TextBlock VerticalAlignment="Center" Text="{DynamicResource Guided.DefaultTriggerRatio}"/>
                 <TextBox Grid.Column="1" Classes="pill-editor" Text="{Binding GuidedTriggerPercent, Converter={StaticResource SafeIntConverter}, UpdateSourceTrigger=PropertyChanged}" ToolTip.Tip="{DynamicResource Guided.TriggerRatioTip}"/>
               </Grid>
               <TextBlock Text="{DynamicResource Guided.Hint}" TextWrapping="Wrap"/>
