@@ -15,6 +15,8 @@ bool writeRegister(uint8_t address, uint8_t reg, uint8_t value) {
 }
 
 // 批量读 count 个连续寄存器（MPR121 支持地址自动递增）。
+// 注意：总线刻意保持 100 kHz。实测 400 kHz 在走线最长的一块板卡上读寄存器 100% 失败
+//（0.3.0 的 100 kHz 从未出现），为保全板可用不上提速，勿改回 400k。
 bool readRegisters(uint8_t address, uint8_t reg, uint8_t* buffer, uint8_t count) {
   Wire.beginTransmission(address);
   Wire.write(reg);
@@ -29,7 +31,6 @@ bool readRegisters(uint8_t address, uint8_t reg, uint8_t* buffer, uint8_t count)
 bool Mpr121Hardware::begin() {
 #ifdef ARDUINO
   Wire.begin();
-  Wire.setClock(400000UL);
   bool allPresent = true;
   for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
     online_[board] = devices[board].begin(touchmap::BoardAddresses[board], &Wire);
@@ -47,6 +48,11 @@ bool Mpr121Hardware::begin() {
       recordI2cError(board);
     }
   }
+  // 必须在 Adafruit begin() 之后设置：Adafruit_I2CDevice::begin() 内部调用 Wire.begin()，
+  // 总线速率保持 Adafruit begin() 设定的默认 100 kHz，不再提速。曾把 setClock(400kHz)
+  // 挪到 begin() 之后以提回报率（实测 touch+filtered 42→84 Hz），但真机验证发现走线最长
+  // 的一块板卡在 400k 下读寄存器 100% 失败（0.3.0 的 100k 从未出现），为保全板可用
+  // 已整体还原，详见 readRegisters 处注释。
   return allPresent;
 #else
   for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
@@ -330,6 +336,61 @@ void Mpr121Hardware::snapshot(uint16_t filteredValues[touchmap::ChannelCount],
       const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
       filteredValues[index] = hostFiltered_[index];
       baselineValues[index] = hostBaseline_[index];
+      if (baselineValues[index] != 0) status[board] |= 4;
+    }
+    i2cErrorSinceSnapshot_[board] = false;
+#endif
+  }
+}
+
+void Mpr121Hardware::snapshotPartial(uint16_t filteredValues[touchmap::ChannelCount],
+                                     uint16_t baselineValues[touchmap::ChannelCount],
+                                     uint8_t status[touchmap::BoardCount],
+                                     bool wantFiltered, bool wantBaseline,
+                                     const bool* boardEnabled) {
+  for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
+    status[board] = static_cast<uint8_t>((online_[board] ? 1 : 0) |
+                                         (initialized_[board] ? 2 : 0) |
+                                         (i2cErrorSinceSnapshot_[board] ? 8 : 0));
+    const bool boardActive = boardEnabled != nullptr && board < touchmap::BoardCount && boardEnabled[board];
+    if (!online_[board] || !boardActive || (!wantFiltered && !wantBaseline)) {
+      // 整板被掩码 / 无字段需求：不发起任何 I2C 事务，数据置零，状态只报无需读寄存器的位。
+      for (uint8_t channel = 0; channel < 12; ++channel) {
+        const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
+        filteredValues[index] = 0;
+        baselineValues[index] = 0;
+      }
+      continue;
+    }
+#ifdef ARDUINO
+    const uint8_t address = touchmap::BoardAddresses[board];
+    uint8_t filteredRaw[24] = {};
+    uint8_t baselineRaw[12] = {};
+    bool filteredOk = true;
+    bool baselineOk = true;
+    if (wantFiltered) {
+      filteredOk = readRegisters(address, 0x04, filteredRaw, 24);
+      if (!filteredOk) recordI2cError(board);
+    }
+    if (wantBaseline) {
+      baselineOk = readRegisters(address, 0x1E, baselineRaw, 12);
+      if (!baselineOk) recordI2cError(board);
+    }
+    for (uint8_t channel = 0; channel < 12; ++channel) {
+      const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
+      filteredValues[index] = filteredOk
+                                  ? static_cast<uint16_t>(filteredRaw[channel * 2]) |
+                                        (static_cast<uint16_t>(filteredRaw[channel * 2 + 1]) << 8)
+                                  : 0;
+      baselineValues[index] = baselineOk ? static_cast<uint16_t>(baselineRaw[channel]) << 2 : 0;
+      if (baselineValues[index] != 0) status[board] |= 4;
+    }
+    i2cErrorSinceSnapshot_[board] = false;
+#else
+    for (uint8_t channel = 0; channel < 12; ++channel) {
+      const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
+      filteredValues[index] = wantFiltered ? hostFiltered_[index] : 0;
+      baselineValues[index] = wantBaseline ? hostBaseline_[index] : 0;
       if (baselineValues[index] != 0) status[board] |= 4;
     }
     i2cErrorSinceSnapshot_[board] = false;

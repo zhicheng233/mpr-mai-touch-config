@@ -16,7 +16,7 @@ constexpr uint8_t Patch = 0;
 
 // 协议版本跟着 PROTOCOL.md 走；与固件语义版本相互独立。
 constexpr uint8_t ProtocolMajor = 1;
-constexpr uint8_t ProtocolMinor = 2;
+constexpr uint8_t ProtocolMinor = 3;
 
 }  // namespace firmware_version
 
