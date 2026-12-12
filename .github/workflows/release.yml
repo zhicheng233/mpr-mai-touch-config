@@ -42,6 +42,7 @@ jobs:
         shell: bash
         run: |
           current="${GITHUB_REF_NAME}"
+          version="${current#firmware-v}"
           previous="$(git tag --sort=-version:refname --list 'firmware-v*' | awk -v current="$current" '$0 == current { found = 1; next } found { print; exit }')"
           if [ -n "$previous" ]; then
             range="${previous}..${current}"
@@ -49,24 +50,37 @@ jobs:
             range="$current"
           fi
           {
-            echo "## Changes since ${previous:-the beginning of the repository}"
+            echo "# maimai touch firmware ${version}"
             echo
-            git log "$range" --pretty=format:'- %s — %an <%ae>'
+            echo "## 下载说明"
             echo
+            echo "- \\`firmware.bin\\`：Seeed XIAO SAMD21 的设备固件，供配置工具的固件页或 bossac 刷写。"
+            echo "- \\`firmware.json\\`：固件版本、协议、目标板和大小清单，通常由配置工具自动使用。"
+            echo "- 普通用户建议下载桌面配置工具 Release；工具包已经附带匹配的固件和 Windows 刷写工具。"
+            echo
+            echo "## 更新内容"
+            echo
+            git log --no-merges "$range" --pretty=format:'- %s — %an <%ae>'
+            echo
+            echo
+            echo "## 贡献者"
+            echo
+            git shortlog -sne --no-merges "$range"
           } > RELEASE_NOTES.md
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          name: Firmware ${{ github.ref_name }}
+          name: maimai touch firmware ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
           files: |
             firmware/.pio/build/seeed_xiao/firmware.bin
             firmware/.pio/build/seeed_xiao/firmware.json
-          make_latest: true
+          fail_on_unmatched_files: true
+          make_latest: false
 
-  tool-release:
-    name: Publish desktop tool release
+  tool-windows:
+    name: Build Windows desktop tool
     if: startsWith(github.ref, 'refs/tags/tool-v')
     runs-on: windows-latest
     steps:
@@ -83,14 +97,16 @@ jobs:
       - name: Install PlatformIO
         run: python -m pip install --upgrade platformio
 
-      - name: Build firmware bundled with the tool
-        id: bundled_firmware
-        run: python tools/ci_version.py firmware --mode ci
-
-      - name: Compile bundled firmware
-        working-directory: firmware
+      - name: Resolve bundled firmware version
+        shell: pwsh
         env:
-          MAIMAI_BUILD_VERSION: ${{ steps.bundled_firmware.outputs.version }}
+          TOOL_TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:TOOL_TAG.Substring("tool-v".Length)
+          python tools/ci_version.py firmware --mode release --tag "firmware-v$version"
+
+      - name: Build bundled firmware
+        working-directory: firmware
         run: pio run -e seeed_xiao
 
       - name: Set up .NET 9 SDK
@@ -98,68 +114,189 @@ jobs:
         with:
           dotnet-version: 9.0.x
 
-      - name: Resolve release desktop tool version
-        id: tool_version
-        run: python tools/ci_version.py tool --mode release --tag "$env:GITHUB_REF_NAME"
+      - name: Restore
+        run: dotnet restore software/MaimaiTouchTool.sln
 
-      - name: Restore and test
+      - name: Test
+        run: dotnet test software/MaimaiTouchTool.sln --configuration Release --no-restore
+
+      - name: Publish framework-dependent Windows tool
+        shell: pwsh
         env:
-          BUILD_VERSION: ${{ steps.tool_version.outputs.version }}
+          TOOL_TAG: ${{ github.ref_name }}
         run: |
-          dotnet restore software/MaimaiTouchTool.sln
-          dotnet test software/MaimaiTouchTool.sln --configuration Release --no-restore "-p:Version=$env:BUILD_VERSION" "-p:IncludeSourceRevisionInInformationalVersion=false"
+          $version = $env:TOOL_TAG.Substring("tool-v".Length)
+          dotnet publish software/MaimaiTouchTool/MaimaiTouchTool.csproj --configuration Release --runtime win-x64 --self-contained false "-p:Version=$version" "-p:IncludeSourceRevisionInInformationalVersion=false" -p:PublishSingleFile=true --output artifacts/tool-win-framework-dependent
 
-      - name: Publish framework-dependent single-file tool
+      - name: Publish self-contained Windows tool
+        shell: pwsh
         env:
-          BUILD_VERSION: ${{ steps.tool_version.outputs.version }}
-        run: dotnet publish software/MaimaiTouchTool/MaimaiTouchTool.csproj --configuration Release --runtime win-x64 --self-contained false "-p:Version=$env:BUILD_VERSION" "-p:IncludeSourceRevisionInInformationalVersion=false" -p:PublishSingleFile=true --output artifacts/tool-framework-dependent
+          TOOL_TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:TOOL_TAG.Substring("tool-v".Length)
+          dotnet publish software/MaimaiTouchTool/MaimaiTouchTool.csproj --configuration Release --runtime win-x64 --self-contained true "-p:Version=$version" "-p:IncludeSourceRevisionInInformationalVersion=false" -p:PublishSingleFile=true --output artifacts/tool-win-self-contained
 
-      - name: Publish self-contained single-file tool
-        env:
-          BUILD_VERSION: ${{ steps.tool_version.outputs.version }}
-        run: dotnet publish software/MaimaiTouchTool/MaimaiTouchTool.csproj --configuration Release --runtime win-x64 --self-contained true "-p:Version=$env:BUILD_VERSION" "-p:IncludeSourceRevisionInInformationalVersion=false" -p:PublishSingleFile=true --output artifacts/tool-self-contained
-
-      - name: Verify bundled firmware and create archives
+      - name: Package Windows tools
         shell: pwsh
         run: |
-          $publishDirs = @('artifacts/tool-framework-dependent', 'artifacts/tool-self-contained')
-          foreach ($dir in $publishDirs) {
-            if (-not (Test-Path "$dir/Firmware/firmware.bin")) {
-              throw "Firmware binary was not included in $dir"
-            }
-            if (-not (Test-Path "$dir/Firmware/firmware.json")) {
-              throw "Firmware manifest was not included in $dir"
-            }
-            if (-not (Test-Path "$dir/Firmware/bossac.exe")) {
-              throw "bossac executable was not included in $dir"
-            }
-          }
-          Compress-Archive -Path 'artifacts/tool-framework-dependent/*' -DestinationPath 'artifacts/MaimaiTouchTool-win-x64.zip' -Force
-          Compress-Archive -Path 'artifacts/tool-self-contained/*' -DestinationPath 'artifacts/MaimaiTouchTool-win-x64-selfcontained.zip' -Force
+          Compress-Archive -Path 'artifacts/tool-win-framework-dependent/*' -DestinationPath 'artifacts/MaimaiTouchTool-win-x64-framework-dependent.zip' -Force
+          Compress-Archive -Path 'artifacts/tool-win-self-contained/*' -DestinationPath 'artifacts/MaimaiTouchTool-win-x64-self-contained.zip' -Force
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: tool-windows
+          path: artifacts/*.zip
+          if-no-files-found: error
+
+  tool-linux:
+    name: Build Linux desktop tool
+    if: startsWith(github.ref, 'refs/tags/tool-v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install PlatformIO
+        run: python -m pip install --upgrade platformio
+
+      - name: Resolve bundled firmware version
+        env:
+          TOOL_TAG: ${{ github.ref_name }}
+        run: |
+          version="${TOOL_TAG#tool-v}"
+          python tools/ci_version.py firmware --mode release --tag "firmware-v${version}"
+
+      - name: Build bundled firmware
+        working-directory: firmware
+        run: pio run -e seeed_xiao
+
+      - name: Set up .NET 9 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Restore
+        run: dotnet restore software/MaimaiTouchTool.sln
+
+      - name: Test
+        run: dotnet test software/MaimaiTouchTool.sln --configuration Release --no-restore
+
+      - name: Publish framework-dependent Linux tool
+        env:
+          TOOL_TAG: ${{ github.ref_name }}
+        run: |
+          version="${TOOL_TAG#tool-v}"
+          dotnet publish software/MaimaiTouchTool/MaimaiTouchTool.csproj --configuration Release --runtime linux-x64 --self-contained false "-p:Version=${version}" "-p:IncludeSourceRevisionInInformationalVersion=false" -p:PublishSingleFile=true --output artifacts/tool-linux-framework-dependent
+
+      - name: Publish self-contained Linux tool
+        env:
+          TOOL_TAG: ${{ github.ref_name }}
+        run: |
+          version="${TOOL_TAG#tool-v}"
+          dotnet publish software/MaimaiTouchTool/MaimaiTouchTool.csproj --configuration Release --runtime linux-x64 --self-contained true "-p:Version=${version}" "-p:IncludeSourceRevisionInInformationalVersion=false" -p:PublishSingleFile=true --output artifacts/tool-linux-self-contained
+
+      - name: Package Linux tools
+        run: |
+          rm -f artifacts/tool-linux-framework-dependent/Firmware/bossac.exe
+          rm -f artifacts/tool-linux-self-contained/Firmware/bossac.exe
+          printf '%s\n' \
+            'maimai touch Linux configuration tool' \
+            '' \
+            'The self-contained package includes the .NET 9 runtime. The framework-dependent' \
+            'package requires a compatible .NET 9 runtime installed on the system.' \
+            '' \
+            'The current one-click firmware flasher is Windows-only. Use Linux bossac and' \
+            'the firmware.bin from the firmware release for manual flashing on Linux.' \
+            > artifacts/tool-linux-framework-dependent/README-Linux.txt
+          cp artifacts/tool-linux-framework-dependent/README-Linux.txt artifacts/tool-linux-self-contained/README-Linux.txt
+          chmod +x artifacts/tool-linux-framework-dependent/MaimaiTouchTool
+          chmod +x artifacts/tool-linux-self-contained/MaimaiTouchTool
+          (cd artifacts/tool-linux-framework-dependent && zip -r ../MaimaiTouchTool-linux-x64-framework-dependent.zip .)
+          (cd artifacts/tool-linux-self-contained && zip -r ../MaimaiTouchTool-linux-x64-self-contained.zip .)
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: tool-linux
+          path: artifacts/*.zip
+          if-no-files-found: error
+
+  tool-release:
+    name: Publish desktop tool release
+    if: startsWith(github.ref, 'refs/tags/tool-v')
+    needs: [tool-windows, tool-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Windows packages
+        uses: actions/download-artifact@v4
+        with:
+          name: tool-windows
+          path: artifacts
+
+      - name: Download Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          name: tool-linux
+          path: artifacts
 
       - name: Prepare release notes
         shell: bash
         run: |
           current="${GITHUB_REF_NAME}"
+          version="${current#tool-v}"
           previous="$(git tag --sort=-version:refname --list 'tool-v*' | awk -v current="$current" '$0 == current { found = 1; next } found { print; exit }')"
           if [ -n "$previous" ]; then
             range="${previous}..${current}"
           else
             range="$current"
           fi
+          firmware_tag="firmware-v${version}"
           {
-            echo "## Changes since ${previous:-the beginning of the repository}"
+            echo "# maimai touch configuration tool ${version}"
             echo
-            git log "$range" --pretty=format:'- %s — %an <%ae>'
+            echo "## 下载选择"
             echo
+            echo "这些压缩包都是桌面配置工具，不是直接刷入芯片的固件："
+            echo
+            echo "| 文件 | 用途 | 运行环境 |"
+            echo "| --- | --- | --- |"
+            echo "| \\`MaimaiTouchTool-win-x64-self-contained.zip\\` | Windows 配置工具，推荐普通用户使用 | 自带 .NET 9，无需另装运行时；包含匹配固件和 bossac.exe，可一键刷写 |"
+            echo "| \\`MaimaiTouchTool-win-x64-framework-dependent.zip\\` | Windows 配置工具 | 需要安装 .NET 9 Runtime；包含匹配固件和 bossac.exe |"
+            echo "| \\`MaimaiTouchTool-linux-x64-self-contained.zip\\` | Linux x64 配置工具 | 自带 .NET 9，无需另装运行时；支持配置、遥测和调参 |"
+            echo "| \\`MaimaiTouchTool-linux-x64-framework-dependent.zip\\` | Linux x64 配置工具 | 需要安装 .NET 9 Runtime；支持配置、遥测和调参 |"
+            echo
+            echo "Windows 版本内置固件刷写流程。Linux 版本当前不包含 Windows bossac，也不提供自动刷写；Linux 用户请使用 Linux 版 bossac 和 [firmware-v${version}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${firmware_tag}) 中的 \\`firmware.bin\\` 手动刷写。"
+            echo
+            echo "每个配置工具包都包含与本次工具 Release 匹配的 \\`firmware.bin\\` 和 \\`firmware.json\\`；普通用户不需要单独下载固件 Release。"
+            echo
+            echo "## 更新内容"
+            echo
+            git log --no-merges "$range" --pretty=format:'- %s — %an <%ae>'
+            echo
+            echo
+            echo "## 贡献者"
+            echo
+            git shortlog -sne --no-merges "$range"
           } > RELEASE_NOTES.md
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          name: Desktop tool ${{ github.ref_name }}
+          name: maimai touch configuration tool ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
-          files: |
-            artifacts/MaimaiTouchTool-win-x64.zip
-            artifacts/MaimaiTouchTool-win-x64-selfcontained.zip
-          make_latest: false
+          files: artifacts/*.zip
+          fail_on_unmatched_files: true
+          make_latest: true

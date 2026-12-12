@@ -78,10 +78,15 @@ dotnet run --project MaimaiTouchTool/MaimaiTouchTool.csproj
 # 测试
 dotnet test
 
-# 打包发布 (Windows x64 单文件)
+# 打包发布（Windows x64 单文件）
 dotnet publish MaimaiTouchTool/MaimaiTouchTool.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true
+
+# Linux x64 单文件
+dotnet publish MaimaiTouchTool/MaimaiTouchTool.csproj -c Release -r linux-x64 --self-contained false -p:PublishSingleFile=true
 ```
 产物输出至：`MaimaiTouchTool/bin/Release/net9.0/win-x64/publish/MaimaiTouchTool.exe`。
+
+发布包分为两类：`self-contained` 自带 .NET 9 运行时，解压即可运行；`framework-dependent` 体积更小，但需要安装 .NET 9 Runtime。Windows 版本附带 `bossac.exe` 并支持一键刷写；Linux 版本用于配置、遥测和调参，当前需要使用 Linux 版 bossac 手动刷写固件。
 # 实验性防卡键补偿（固件 0.1.0 / 协议 1.2）
 
 配置页最底部提供「实验性功能」总开关：默认关闭，开启后展开「实验性防卡键补偿」设置，可选择「仅观察」或「启用补偿」，并勾选参与按键。
