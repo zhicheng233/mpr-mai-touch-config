@@ -1,3 +1,6 @@
+using MaimaiTouchTool.Localization;
+using MaimaiTouchTool.Mcp;
+using MaimaiTouchTool.Persistence;
 using MaimaiTouchTool.Protocol;
 using MaimaiTouchTool.Transport;
 using MaimaiTouchTool.ViewModels;
@@ -776,7 +779,7 @@ public sealed class GuidedCalibrationTests
         Assert.DoesNotContain(endpoint.Requests, r => r.Type == (byte)ProtocolConstants.FrameType.SaveConfig);
     }
 
-    private static void FeedMeasurement(MainViewModel vm, ConfigBlob config, int[] keys, ref uint time, int repeats, int stuckKey = -1)
+    private static void FeedMeasurement(MainViewModel vm, ConfigBlob config, int[] keys, ref uint time, int repeats, int stuckKey = -1, int drop = 40, int missedKey = -1)
     {
         var timestamp = time;
         ulong latchedBits = 0;
@@ -786,9 +789,10 @@ public sealed class GuidedCalibrationTests
             {
                 timestamp += 30;
                 var filtered = Enumerable.Repeat((ushort)400, 48).ToArray();
-                if (key >= 0) filtered[KeyMapping.ChannelIndexOf(config.Mapping[key])] = 360;
+                if (key >= 0) filtered[KeyMapping.ChannelIndexOf(config.Mapping[key])] = (ushort)(400 - drop);
                 if (key >= 0 && key == stuckKey) latchedBits |= 1UL << key;
-                vm.PushGuidedFrameForTest(new DebugFrame(timestamp, (key >= 0 ? 1UL << key : 0) | latchedBits, filtered,
+                var bits = key >= 0 && key != missedKey ? 1UL << key : 0UL;
+                vm.PushGuidedFrameForTest(new DebugFrame(timestamp, bits | latchedBits, filtered,
                     Enumerable.Repeat((ushort)400, 48).ToArray(), [7, 7, 7, 7], 0));
             }
         }
@@ -870,5 +874,314 @@ public sealed class GuidedCalibrationTests
 
         Assert.True(fired);
         Assert.Equal(30, preview.TriggerPercent);
+    }
+
+    [Fact]
+    public async Task GuidedStartBlockerReportsConflictAndUnblocksAfterResolution()
+    {
+        var port = $"COM_GUIDED_CONFLICT_{Guid.NewGuid():N}";
+        var identity = new DeviceIdentity(port, null, 1, 3);
+        var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "MaimaiTouchTool", identity.StableKey.Replace(':', '_') + ".json");
+        try
+        {
+            await ConfigJsonStore.SaveAtomicAsync(path, new ConfigDocument(identity, Config(baseThreshold: 99), new ConfigStatus(false, false)));
+            var endpoint = new FakeSerialEndpoint();
+            await using var vm = new MainViewModel(_ => { var t = new SerialTransport(endpoint); return (t, t); });
+            vm.SelectedPort = port;
+            await vm.RunConnectForTestAsync();
+            Assert.True(vm.IsConnected, vm.StatusMessage);
+            Assert.True(vm.HasConflict);
+            Assert.False(vm.IsDirty);
+            Assert.False(vm.StartGuidedCommand.CanExecute(null));
+            Assert.True(vm.HasGuidedStartBlocker);
+            Assert.Equal(Localizer.Instance["Guided.BlockConflict"], vm.GuidedStartBlocker);
+
+            vm.UseDeviceCommand.Execute(null);
+            await WaitFor(() => !vm.HasConflict);
+            Assert.False(vm.HasGuidedStartBlocker);
+            Assert.Equal(string.Empty, vm.GuidedStartBlocker);
+            Assert.True(vm.StartGuidedCommand.CanExecute(null));
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task GuidedStartDisabledWhenNoBoardsSelected()
+    {
+        var port = $"COM_GUIDED_NOBOARDS_{Guid.NewGuid():N}";
+        var identity = new DeviceIdentity(port, null, 1, 3);
+        var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "MaimaiTouchTool", identity.StableKey.Replace(':', '_') + ".json");
+        try
+        {
+            var endpoint = new FakeSerialEndpoint();
+            await using var vm = new MainViewModel(_ => { var t = new SerialTransport(endpoint); return (t, t); });
+            vm.SelectedPort = port;
+            await vm.RunConnectForTestAsync();
+            Assert.True(vm.StartGuidedCommand.CanExecute(null));
+
+            foreach (var board in vm.GuidedBoardChoices) board.Selected = false;
+            Assert.False(vm.HasSelectedGuidedBoards);
+            Assert.False(vm.StartGuidedCommand.CanExecute(null));
+            Assert.True(vm.HasGuidedStartBlocker);
+            Assert.Equal(Localizer.Instance["Guided.BlockNoBoards"], vm.GuidedStartBlocker);
+
+            vm.GuidedBoardChoices[0].Selected = true;
+            Assert.True(vm.HasSelectedGuidedBoards);
+            Assert.False(vm.HasGuidedStartBlocker);
+            Assert.True(vm.StartGuidedCommand.CanExecute(null));
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task FailedVerificationRecomputesThresholdsAndKeepsResultEditable()
+    {
+        var endpoint = new FakeSerialEndpoint();
+        await using var vm = new MainViewModel(_ => { var t = new SerialTransport(endpoint); return (t, t); });
+        vm.SelectedPort = "COM_GUIDED_FAIL_EDIT_TEST";
+        await vm.RunConnectForTestAsync();
+        foreach (var board in vm.GuidedBoardChoices) board.Selected = board.Board == 0;
+        var original = endpoint.AppliedConfig;
+        var keys = Enumerable.Range(0, 34).Where(k => KeyMapping.BoardOf(original.Mapping[k]) == 0).ToArray();
+
+        await vm.RunStartGuidedForTestAsync();
+        await endpoint.StreamStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        uint time = 0;
+        FeedMeasurement(vm, original, keys, ref time, repeats: 5, drop: 100);
+        await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+        var key0Before = vm.GuidedKeys.Single(k => k.Outcome.KeyIndex == keys[0]).Outcome.KeyThreshold;
+
+        await vm.RunVerifyGuidedForTestAsync();
+        time = 0;
+        FeedMeasurement(vm, original, keys, ref time, repeats: 8, drop: 100, missedKey: keys[0]);
+        await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+
+        // RAM trial stays locked on main editor, but Calibration result table stays editable.
+        Assert.True(vm.IsGuidedLocked);
+        Assert.False(vm.CanEditGuidedSelection);
+        Assert.True(vm.CanEditGuidedResult);
+
+        var key0After = vm.GuidedKeys.Single(k => k.Outcome.KeyIndex == keys[0]);
+        Assert.Equal("Guided.VerifyMissed", key0After.VerificationReason);
+        Assert.True(key0After.Outcome.KeyThreshold < key0Before,
+            $"Expected refined threshold < {key0Before}, got {key0After.Outcome.KeyThreshold}.");
+
+        // User can further lower per-key preference and re-verify cleanly.
+        key0After.TriggerPercent = 25;
+        Assert.True(key0After.Outcome.KeyThreshold <= 28);
+        Assert.True(vm.VerifyGuidedCommand.CanExecute(null));
+
+        await vm.RunVerifyGuidedForTestAsync();
+        time = 0;
+        FeedMeasurement(vm, original, keys, ref time, repeats: 8, drop: 100);
+        await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+        Assert.True(vm.ApplyGuidedResultCommand.CanExecute(null), vm.GuidedVerificationLabel);
+    }
+
+    [Fact]
+    public async Task ChangingDefaultPreferenceSyncsUnoverriddenKeyPreviewsAndResetClearsOverrides()
+    {
+        var endpoint = new FakeSerialEndpoint();
+        await using var vm = new MainViewModel(_ => { var t = new SerialTransport(endpoint); return (t, t); });
+        vm.SelectedPort = "COM_GUIDED_PREF_SYNC_TEST";
+        await vm.RunConnectForTestAsync();
+        foreach (var board in vm.GuidedBoardChoices) board.Selected = board.Board == 0;
+        var original = endpoint.AppliedConfig;
+        var keys = Enumerable.Range(0, 34).Where(k => KeyMapping.BoardOf(original.Mapping[k]) == 0).ToArray();
+
+        await vm.RunStartGuidedForTestAsync();
+        await endpoint.StreamStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        uint time = 0;
+        FeedMeasurement(vm, original, keys, ref time, repeats: 5, drop: 200);
+        await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+
+        Assert.False(vm.HasGuidedKeyPreferenceOverrides);
+        Assert.False(vm.ResetGuidedKeyPreferencesCommand.CanExecute(null));
+
+        vm.GuidedKeys[0].TriggerPercent = 30;
+        Assert.True(vm.HasGuidedKeyPreferenceOverrides);
+        Assert.True(vm.ResetGuidedKeyPreferencesCommand.CanExecute(null));
+        Assert.Equal(60, vm.GuidedKeys[0].Outcome.KeyThreshold);
+
+        vm.GuidedTriggerPercent = 70;
+        Assert.Equal(30, vm.GuidedKeys[0].TriggerPercent);
+        Assert.Equal(60, vm.GuidedKeys[0].Outcome.KeyThreshold);
+        Assert.Equal(70, vm.GuidedKeys[1].TriggerPercent);
+        Assert.Equal(140, vm.GuidedKeys[1].Outcome.KeyThreshold);
+        Assert.Contains("safe", vm.GuidedKeys[1].SafeRangeLabel);
+
+        vm.ResetGuidedKeyPreferencesCommand.Execute(null);
+        Assert.False(vm.HasGuidedKeyPreferenceOverrides);
+        Assert.False(vm.ResetGuidedKeyPreferencesCommand.CanExecute(null));
+        Assert.All(vm.GuidedKeys, k => Assert.Equal(70, k.TriggerPercent));
+        Assert.Equal(140, vm.GuidedKeys[0].Outcome.KeyThreshold);
+    }
+
+    [Fact]
+    public async Task EditingPreferenceOrAdoptionAfterPassedVerificationInvalidatesAcceptance()
+    {
+        var endpoint = new FakeSerialEndpoint();
+        await using var vm = new MainViewModel(_ => { var t = new SerialTransport(endpoint); return (t, t); });
+        vm.SelectedPort = "COM_GUIDED_INVALIDATE_TEST";
+        await vm.RunConnectForTestAsync();
+        foreach (var board in vm.GuidedBoardChoices) board.Selected = board.Board == 0;
+        var original = endpoint.AppliedConfig;
+        var keys = Enumerable.Range(0, 34).Where(k => KeyMapping.BoardOf(original.Mapping[k]) == 0).ToArray();
+
+        await vm.RunStartGuidedForTestAsync();
+        await endpoint.StreamStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        uint time = 0;
+        FeedMeasurement(vm, original, keys, ref time, repeats: 5, drop: 120);
+        await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+
+        async Task PassVerificationAsync()
+        {
+            await vm.RunVerifyGuidedForTestAsync();
+            uint t = 0;
+            FeedMeasurement(vm, original, keys, ref t, repeats: 8, drop: 120);
+            await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+            Assert.True(vm.ApplyGuidedResultCommand.CanExecute(null), vm.GuidedVerificationLabel);
+        }
+
+        await PassVerificationAsync();
+        vm.GuidedTriggerPercent = 40;
+        Assert.False(vm.ApplyGuidedResultCommand.CanExecute(null));
+
+        await PassVerificationAsync();
+        vm.GuidedKeys[0].Adopt = false;
+        Assert.False(vm.ApplyGuidedResultCommand.CanExecute(null));
+        vm.GuidedKeys[0].Adopt = true;
+
+        await PassVerificationAsync();
+        vm.GuidedBoards[0].Adopt = false;
+        Assert.False(vm.ApplyGuidedResultCommand.CanExecute(null));
+    }
+
+    [Fact]
+    public async Task CancellingVerificationAppliesMidRunPreferenceAdjustments()
+    {
+        var endpoint = new FakeSerialEndpoint();
+        await using var vm = new MainViewModel(_ => { var t = new SerialTransport(endpoint); return (t, t); });
+        vm.SelectedPort = "COM_GUIDED_MIDRUN_PREF_TEST";
+        await vm.RunConnectForTestAsync();
+        foreach (var board in vm.GuidedBoardChoices) board.Selected = board.Board == 0;
+        var original = endpoint.AppliedConfig;
+        var keys = Enumerable.Range(0, 34).Where(k => KeyMapping.BoardOf(original.Mapping[k]) == 0).ToArray();
+
+        await vm.RunStartGuidedForTestAsync();
+        await endpoint.StreamStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        uint time = 0;
+        FeedMeasurement(vm, original, keys, ref time, repeats: 5, drop: 200);
+        await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+        Assert.Equal(100, vm.GuidedKeys[0].Outcome.KeyThreshold);
+
+        await vm.RunVerifyGuidedForTestAsync();
+        Assert.True(vm.IsGuidedVerifying);
+
+        // Advance through warmup and baseline until CurrentTarget is armed.
+        uint verifyTime = 0;
+        for (var i = 0; i < 150 && !vm.HasCurrentKey; i++)
+        {
+            verifyTime += 30;
+            vm.PushGuidedFrameForTest(new DebugFrame(verifyTime, 0,
+                Enumerable.Repeat((ushort)400, 48).ToArray(),
+                Enumerable.Repeat((ushort)400, 48).ToArray(), [7, 7, 7, 7], 0));
+        }
+        Assert.True(vm.HasCurrentKey);
+        vm.CurrentKeyTriggerPercent = 25;
+
+        await vm.RunCancelGuidedForTestAsync();
+        Assert.False(vm.IsGuidedVerifying);
+        Assert.False(vm.IsGuidedLocked);
+        Assert.Equal(original.Encode(), endpoint.AppliedConfig.Encode());
+        Assert.Equal(25, vm.GuidedKeys[0].TriggerPercent);
+        Assert.Equal(GuidedCalibrationAlgorithm.RoundToQuantum(50), vm.GuidedKeys[0].Outcome.KeyThreshold);
+    }
+
+    [Fact]
+    public async Task SingletonEventsDoNotLeakRecreatedModelsOrDisposedViewModel()
+    {
+        static async Task<(WeakReference<BoardEditorModel>, WeakReference<ElectrodeEditorModel>, WeakReference<KeyMappingModel>, WeakReference<GuidedKeyPreview>, WeakReference<MainViewModel>)> CreateAndDiscardAsync()
+        {
+            var vm = new MainViewModel();
+            var oldBoard = new WeakReference<BoardEditorModel>(vm.Editor.Boards[0]);
+            var oldElectrode = new WeakReference<ElectrodeEditorModel>(vm.Editor.Electrodes[0]);
+            var oldMapping = new WeakReference<KeyMappingModel>(vm.Editor.KeyMappings[0]);
+            vm.Editor.Update(ConfigBlob.Defaults());
+
+            var outcome = GuidedCalibrationAlgorithm.Compute([Key(0, 200)], Config(), 0.5).Keys.Single();
+            var oldPreview = new WeakReference<GuidedKeyPreview>(new GuidedKeyPreview(outcome, 50, trackLanguageWeakly: false));
+            var vmRef = new WeakReference<MainViewModel>(vm);
+            await vm.DisposeAsync();
+            return (oldBoard, oldElectrode, oldMapping, oldPreview, vmRef);
+        }
+
+        var (boardRef, electrodeRef, mappingRef, previewRef, vmRef) = await CreateAndDiscardAsync();
+        for (var i = 0; i < 4; i++)
+        {
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.False(boardRef.TryGetTarget(out _));
+        Assert.False(electrodeRef.TryGetTarget(out _));
+        Assert.False(mappingRef.TryGetTarget(out _));
+        Assert.False(previewRef.TryGetTarget(out _));
+        Assert.False(vmRef.TryGetTarget(out _));
+    }
+
+    [Fact]
+    public async Task CancellingCalibrationMarksTransportLostWhenPortCloses()
+    {
+        var endpoint = new FakeSerialEndpoint();
+        await using var vm = new MainViewModel(_ => { var t = new SerialTransport(endpoint); return (t, t); });
+        vm.SelectedPort = "COM_CAL_CANCEL_TEST";
+        await vm.RunConnectForTestAsync();
+        Assert.True(vm.IsConnected);
+
+        endpoint.SuppressResponses = true;
+        vm.CalibrateCommand.Execute(null);
+        await WaitFor(() => vm.IsCalibrating);
+        vm.CancelCalibrationCommand.Execute(null);
+        await WaitFor(() => !vm.IsCalibrating && !vm.IsBusy);
+
+        Assert.False(vm.IsConnected);
+        Assert.Equal(ConnectionStatus.Disconnected, vm.Status);
+    }
+
+    [Fact]
+    public async Task McpCommandsRejectConcurrentCallsWhileGameModeIsActive()
+    {
+        var endpoint = new FakeSerialEndpoint();
+        await using var vm = new MainViewModel(_ => { var t = new SerialTransport(endpoint); return (t, t); });
+        vm.SelectedPort = "COM_MCP_GUARD_TEST";
+        await vm.RunConnectForTestAsync();
+        Assert.True(vm.IsConnected);
+
+        var gameTask = vm.RunGameModeForTestAsync();
+        await WaitFor(() => endpoint.Mode == ProtocolConstants.DeviceMode.Game);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => vm.RunMcpApplyForTestAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => vm.RunMcpSaveForTestAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => vm.RunMcpReadTelemetryForTestAsync(new TelemetryRequest(50, null, null, null), CancellationToken.None));
+
+        var session = new GuiSession(vm);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.ConnectAsync("COM_MCP_GUARD_TEST", cancelled.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.ApplyAsync(cancelled.Token));
+
+        await vm.RunStopGameModeForTestAsync();
+        await gameTask;
+        Assert.False(vm.IsGameMode);
+        Assert.All(vm.TouchKeys, k => Assert.False(k.IsPressed));
     }
 }

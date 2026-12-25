@@ -21,19 +21,21 @@ public sealed class McpGuideModel : NotifyModel
 
     public McpGuideModel()
     {
-        Localizer.Instance.LanguageChanged += (_, _) =>
-        {
-            OnPropertyChanged(nameof(ClientLabels));
-            OnPropertyChanged(nameof(SelectedClientIndex));            OnPropertyChanged(nameof(ConfigSnippet));
-            OnPropertyChanged(nameof(ConfigPathHint));
-            OnPropertyChanged(nameof(ConfigLabel));
-            OnPropertyChanged(nameof(TestCommand));
-            OnPropertyChanged(nameof(CopyLabel));
-            OnPropertyChanged(nameof(ModeLabel));
-            OnPropertyChanged(nameof(ModeHint));
-            OnPropertyChanged(nameof(ShowStartServerWarning));
-            foreach (var tool in Tools) tool.RaiseLocalized();
-        };
+    }
+
+    internal void RaiseLocalized()
+    {
+        OnPropertyChanged(nameof(ClientLabels));
+        OnPropertyChanged(nameof(SelectedClientIndex));
+        OnPropertyChanged(nameof(ConfigSnippet));
+        OnPropertyChanged(nameof(ConfigPathHint));
+        OnPropertyChanged(nameof(ConfigLabel));
+        OnPropertyChanged(nameof(TestCommand));
+        OnPropertyChanged(nameof(CopyLabel));
+        OnPropertyChanged(nameof(ModeLabel));
+        OnPropertyChanged(nameof(ModeHint));
+        OnPropertyChanged(nameof(ShowStartServerWarning));
+        foreach (var tool in Tools) tool.RaiseLocalized();
     }
 
     /// <summary>当前进程的 exe 绝对路径；设计器/单元测试宿主下会是测试宿主路径。</summary>

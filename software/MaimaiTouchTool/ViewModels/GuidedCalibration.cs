@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using MaimaiTouchTool.Localization;
 using MaimaiTouchTool.Protocol;
 
@@ -386,11 +387,12 @@ public static class GuidedCalibrationAlgorithm
 public sealed class GuidedBoardPreview : NotifyModel
 {
     private bool adopt = true;
+    public event Action<GuidedBoardPreview>? AdoptChanged;
+
     public GuidedBoardPreview(GuidedBoardOutcome outcome)
     {
         Outcome = outcome;
         Index = outcome.BoardIndex;
-        Localizer.Instance.LanguageChanged += (_, _) => { OnPropertyChanged(nameof(Label)); OnPropertyChanged(nameof(Detail)); };
     }
     public GuidedBoardOutcome Outcome { get; private set; }
     public void UpdateOutcome(GuidedBoardOutcome outcome)
@@ -400,7 +402,17 @@ public sealed class GuidedBoardPreview : NotifyModel
         OnPropertyChanged(nameof(Detail));
     }
     public int Index { get; }
-    public bool Adopt { get => adopt; set { adopt = value; OnPropertyChanged(); } }
+    public bool Adopt
+    {
+        get => adopt;
+        set
+        {
+            if (adopt == value) return;
+            adopt = value;
+            OnPropertyChanged();
+            AdoptChanged?.Invoke(this);
+        }
+    }
     public string Label => string.Format(Localizer.Instance["Config.BoardN"], Index);
     public string Detail
     {
@@ -413,22 +425,54 @@ public sealed class GuidedBoardPreview : NotifyModel
                    + " · " + string.Format(debounce, Outcome.OldTouchDebounce, Outcome.NewTouchDebounce, Outcome.OldReleaseDebounce, Outcome.NewReleaseDebounce);
         }
     }
+
+    internal void RaiseLocalized()
+    {
+        OnPropertyChanged(nameof(Label));
+        OnPropertyChanged(nameof(Detail));
+    }
 }
 
 /// <summary>预览表中一行逐键结果（带"采纳"勾选）。</summary>
 public sealed class GuidedKeyPreview : NotifyModel
 {
+    // Keep standalone GuidedKeyPreview instances (e.g. unit tests) responsive to LanguageChanged
+    // without rooting discarded instances across PublishGuidedResult() / ClearGuidedResult() cycles.
+    private static readonly ConditionalWeakTable<GuidedKeyPreview, object?> StandaloneLanguageWatchers = new();
+    static GuidedKeyPreview()
+    {
+        Localizer.Instance.LanguageChanged += OnGlobalLanguageChanged;
+    }
+    private static void OnGlobalLanguageChanged(object? sender, EventArgs e)
+    {
+        foreach (var entry in StandaloneLanguageWatchers) entry.Key.RaiseLocalized();
+    }
+
     private bool adopt = true;
     private int triggerPercent;
-    public string? VerificationReason { get; set; }
-    public event Action<GuidedKeyPreview>? TriggerPercentChanged;
+    private string? verificationReason;
 
-    public GuidedKeyPreview(GuidedKeyOutcome outcome, int triggerPercent = 50)
+    public string? VerificationReason
+    {
+        get => verificationReason;
+        set
+        {
+            if (verificationReason == value) return;
+            verificationReason = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(StatusLabel));
+        }
+    }
+
+    public event Action<GuidedKeyPreview>? TriggerPercentChanged;
+    public event Action<GuidedKeyPreview>? AdoptChanged;
+
+    public GuidedKeyPreview(GuidedKeyOutcome outcome, int triggerPercent = 50, bool trackLanguageWeakly = true)
     {
         Outcome = outcome;
-        this.triggerPercent = triggerPercent;
+        this.triggerPercent = Math.Clamp(triggerPercent, 20, 90);
         if (outcome.Status != GuidedKeyStatus.Measured) adopt = false;
-        Localizer.Instance.LanguageChanged += (_, _) => { OnPropertyChanged(nameof(Detail)); OnPropertyChanged(nameof(SafetyDetail)); OnPropertyChanged(nameof(StatusLabel)); OnPropertyChanged(nameof(ThresholdLabel)); };
+        if (trackLanguageWeakly) StandaloneLanguageWatchers.Add(this, null);
     }
     public GuidedKeyOutcome Outcome { get; private set; }
     public void UpdateOutcome(GuidedKeyOutcome outcome)
@@ -436,10 +480,18 @@ public sealed class GuidedKeyPreview : NotifyModel
         Outcome = outcome;
         OnPropertyChanged(nameof(Outcome));
         OnPropertyChanged(nameof(ThresholdLabel));
+        OnPropertyChanged(nameof(SafeRangeLabel));
         OnPropertyChanged(nameof(DepthLabel));
         OnPropertyChanged(nameof(Detail));
         OnPropertyChanged(nameof(SafetyDetail));
         OnPropertyChanged(nameof(StatusLabel));
+    }
+    public void SyncTriggerPercent(int percent)
+    {
+        var clamped = Math.Clamp(percent, 20, 90);
+        if (triggerPercent == clamped) return;
+        triggerPercent = clamped;
+        OnPropertyChanged(nameof(TriggerPercent));
     }
     public int TriggerPercent
     {
@@ -456,11 +508,19 @@ public sealed class GuidedKeyPreview : NotifyModel
     public bool Adopt
     {
         get => adopt;
-        set { adopt = value; OnPropertyChanged(); }
+        set
+        {
+            if (adopt == value) return;
+            adopt = value;
+            OnPropertyChanged();
+            AdoptChanged?.Invoke(this);
+        }
     }
     public string Label => Outcome.Label;
     public string ThresholdLabel => Outcome.Status == GuidedKeyStatus.Measured
         ? string.Format(Localizer.Instance["Guided.KeyThreshold"], Outcome.KeyThreshold) : "—";
+    public string SafeRangeLabel => Outcome.Status == GuidedKeyStatus.Measured && Outcome.SafeLower <= Outcome.SafeUpper
+        ? string.Format(Localizer.Instance["Guided.SafeRangeShort"], Outcome.SafeLower, Outcome.SafeUpper) : "—";
     public string DepthLabel => Outcome.PressDepth > 0 ? $"{Outcome.PressDepth:0} / {Outcome.NoiseSpan:0}" : "—";
     public string Detail => string.Format(Localizer.Instance["Guided.KeyDetail"], Outcome.OldOffset, Outcome.NewOffset, Outcome.KeyThreshold)
         + " · " + string.Format(Localizer.Instance["Guided.SafeRange"], Outcome.SafeLower, Outcome.SafeUpper, Outcome.SampleCount)
@@ -482,4 +542,13 @@ public sealed class GuidedKeyPreview : NotifyModel
         GuidedKeyStatus.UnstableIdle => Localizer.Instance[Outcome.IdleTouched ? "Guided.StatusIdleHardware" : "Guided.StatusIdleDrift"],
         _ => string.Empty
     };
+
+    internal void RaiseLocalized()
+    {
+        OnPropertyChanged(nameof(Detail));
+        OnPropertyChanged(nameof(SafetyDetail));
+        OnPropertyChanged(nameof(StatusLabel));
+        OnPropertyChanged(nameof(ThresholdLabel));
+        OnPropertyChanged(nameof(SafeRangeLabel));
+    }
 }

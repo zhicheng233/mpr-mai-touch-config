@@ -27,11 +27,11 @@ public sealed class BoardEditorModel : NotifyModel
     {
         Index = index;
         Update(config);
-        Localizer.Instance.LanguageChanged += (_, _) =>
-        {
-            OnPropertyChanged(nameof(Label));
-            OnPropertyChanged(nameof(BoardWithAddress));
-        };
+    }
+    internal void RaiseLocalized()
+    {
+        OnPropertyChanged(nameof(Label));
+        OnPropertyChanged(nameof(BoardWithAddress));
     }
     public int Index { get; }
     public int I2cAddress => 0x5A + (Index - 1);
@@ -50,13 +50,25 @@ public sealed class BoardEditorModel : NotifyModel
 
 public sealed class ElectrodeEditorModel : NotifyModel
 {
+    // Keep standalone ElectrodeEditorModel instances (e.g. unit tests) responsive to ThemeChanged
+    // without rooting discarded instances across ConfigurationEditorModel.Update() cycles.
+    private static readonly ConditionalWeakTable<ElectrodeEditorModel, object?> StandaloneThemeWatchers = new();
+    static ElectrodeEditorModel()
+    {
+        ThemeManager.Instance.ThemeChanged += OnGlobalThemeChanged;
+    }
+    private static void OnGlobalThemeChanged(object? sender, EventArgs e)
+    {
+        foreach (var entry in StandaloneThemeWatchers) entry.Key.RaiseThemeChanged();
+    }
+
     private readonly Func<int> stepProvider;
     private int offset;
     private byte mprId;
     private byte portId;
     private bool compensationSelected;
     public bool CompensationSelected { get => compensationSelected; set { if (compensationSelected == value) return; compensationSelected = value; OnPropertyChanged(); } }
-    public ElectrodeEditorModel(int index, string label, int value, byte mprId = 0, byte portId = 0, Func<int>? stepProvider = null)
+    public ElectrodeEditorModel(int index, string label, int value, byte mprId = 0, byte portId = 0, Func<int>? stepProvider = null, bool trackThemeWeakly = true)
     {
         Index = index;
         Label = label;
@@ -66,9 +78,14 @@ public sealed class ElectrodeEditorModel : NotifyModel
         this.stepProvider = stepProvider ?? (() => 4);
         IncreaseCommand = new RelayCommand(() => Nudge(this.stepProvider()));
         DecreaseCommand = new RelayCommand(() => Nudge(-this.stepProvider()));
-        Localizer.Instance.LanguageChanged += (_, _) => OnPropertyChanged(nameof(SensitivityLabel));
-        ThemeManager.Instance.ThemeChanged += (_, _) => OnPropertyChanged(nameof(TintBrush));
+        if (trackThemeWeakly) StandaloneThemeWatchers.Add(this, null);
     }
+    internal void RaiseLocalized()
+    {
+        OnPropertyChanged(nameof(SensitivityLabel));
+        OnPropertyChanged(nameof(Tooltip));
+    }
+    internal void RaiseThemeChanged() => OnPropertyChanged(nameof(TintBrush));
     public int Index { get; }
     public string Label { get; }
     public int Offset { get => offset; set { var clamped = Math.Clamp(value, -127, 127); if (clamped == offset) return; offset = clamped; OnPropertyChanged(); OnPropertyChanged(nameof(SensitivityLabel)); OnPropertyChanged(nameof(TintBrush)); OnPropertyChanged(nameof(Tooltip)); } }
@@ -134,8 +151,8 @@ public sealed class KeyMappingModel : NotifyModel
         Label = label;
         board = KeyMapping.BoardOf(packed);
         channel = KeyMapping.ChannelOf(packed);
-        Localizer.Instance.LanguageChanged += (_, _) => OnPropertyChanged(nameof(StateLabel));
     }
+    internal void RaiseLocalized() => OnPropertyChanged(nameof(StateLabel));
 
     public int Index { get; }
     public string Label { get; }
@@ -185,14 +202,14 @@ public sealed class MappingChannelModel : NotifyModel
         keyOptions = SharedKeyOptions
             .Select(option => option with { SelectCommand = new RelayCommand(() => KeyRequested?.Invoke(this, option.KeyIndex)) })
             .ToArray();
-        Localizer.Instance.LanguageChanged += (_, _) =>
-        {
-            OnPropertyChanged(nameof(KeyLabel));
-            OnPropertyChanged(nameof(PadLabel));
-            OnPropertyChanged(nameof(PadTooltip));
-            OnPropertyChanged(nameof(ChannelLabel));
-            OnPropertyChanged(nameof(StateLabel));
-        };
+    }
+    internal void RaiseLocalized()
+    {
+        OnPropertyChanged(nameof(KeyLabel));
+        OnPropertyChanged(nameof(PadLabel));
+        OnPropertyChanged(nameof(PadTooltip));
+        OnPropertyChanged(nameof(ChannelLabel));
+        OnPropertyChanged(nameof(StateLabel));
     }
 
     /// <summary>用户在下拉框里选了另一个键（-1 = 未分配）；由编辑器裁决换位。</summary>
@@ -252,11 +269,12 @@ public sealed class MappingBoardModel : NotifyModel
         this.slot = slot;
         this.fillCount = fillCount;
         Channels = channels;
-        Localizer.Instance.LanguageChanged += (_, _) =>
-        {
-            OnPropertyChanged(nameof(Label));
-            OnPropertyChanged(nameof(Title));
-        };
+    }
+    internal void RaiseLocalized()
+    {
+        OnPropertyChanged(nameof(Label));
+        OnPropertyChanged(nameof(Title));
+        foreach (var channel in Channels) channel.RaiseLocalized();
     }
 
     /// <summary>用户选了另一个 I2C 地址（板槽位）；由编辑器对调。</summary>
@@ -293,8 +311,8 @@ public sealed class ElectrodeZoneModel : NotifyModel
         IncreaseAllCommand = new RelayCommand(() => NudgeAll(this.stepProvider()));
         DecreaseAllCommand = new RelayCommand(() => NudgeAll(-this.stepProvider()));
         ResetAllCommand = new RelayCommand(ResetAll);
-        Localizer.Instance.LanguageChanged += (_, _) => OnPropertyChanged(nameof(Name));
     }
+    internal void RaiseLocalized() => OnPropertyChanged(nameof(Name));
     public string Key { get; }
     public string NameKey { get; }
     public string Name => Localizer.Instance[NameKey];
@@ -511,6 +529,7 @@ public sealed class ConfigurationEditorModel : NotifyModel
         CompensationMode = config.CompensationMode;
         Boards.Clear();
         for (var i = 0; i < config.Boards.Length; i++) Boards.Add(new BoardEditorModel(i + 1, config.Boards[i]));
+        foreach (var model in KeyMappings) model.PropertyChanged -= OnKeyMappingChanged;
         KeyMappings.Clear();
         var mapping = config.Mapping;
         for (var i = 0; i < mapping.Length && i < Labels.Length; i++) KeyMappings.Add(new KeyMappingModel(i, Labels[i], mapping[i]));
@@ -523,7 +542,7 @@ public sealed class ConfigurationEditorModel : NotifyModel
         {
             var packed = i < mapping.Length ? mapping[i] : (byte)0;
             Electrodes.Add(new ElectrodeEditorModel(i, Labels[i], config.ElectrodeOffsets[i],
-                (byte)KeyMapping.BoardOf(packed), (byte)KeyMapping.ChannelOf(packed), () => Step));
+                (byte)KeyMapping.BoardOf(packed), (byte)KeyMapping.ChannelOf(packed), () => Step, trackThemeWeakly: false));
             Electrodes[^1].CompensationSelected = (config.CompensationKeys & (1UL << i)) != 0;
         }
         Zones.Clear();
@@ -610,5 +629,19 @@ public sealed class ConfigurationEditorModel : NotifyModel
     {
         for (var i = 0; i < Electrodes.Count && i < KeyMappings.Count; i++)
             Electrodes[i].SetHardware((byte)KeyMappings[i].Board, (byte)KeyMappings[i].Channel);
+    }
+
+    internal void RaiseLocalized()
+    {
+        foreach (var board in Boards) board.RaiseLocalized();
+        foreach (var electrode in Electrodes) electrode.RaiseLocalized();
+        foreach (var mapping in KeyMappings) mapping.RaiseLocalized();
+        foreach (var board in BoardMappings) board.RaiseLocalized();
+        foreach (var zone in Zones) zone.RaiseLocalized();
+    }
+
+    internal void RaiseThemeChanged()
+    {
+        foreach (var electrode in Electrodes) electrode.RaiseThemeChanged();
     }
 }

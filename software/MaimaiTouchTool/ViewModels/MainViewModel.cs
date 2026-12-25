@@ -8,6 +8,7 @@ using MaimaiTouchTool.Localization;
 using MaimaiTouchTool.Mcp;
 using MaimaiTouchTool.Persistence;
 using MaimaiTouchTool.Protocol;
+using MaimaiTouchTool.Theming;
 using MaimaiTouchTool.Transport;
 using MaimaiTouchTool.Touch;
 
@@ -42,6 +43,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     private CancellationTokenSource? streamCancellation;
     private Task? debugStreamTask;
     private CancellationTokenSource? gameCancellation;
+    private Task? gameStreamTask;
     private long gameFrameCount;
     private double gameFrameRate;
     private DateTimeOffset gameRateWindowStart;
@@ -66,6 +68,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     private bool guidedFirstFrame = true;
     private MappingLearnSession? mappingSession;
     private CancellationTokenSource? mappingCancellation;
+    private Task? mappingStreamTask;
     private string mappingStepLabel = string.Empty;
     private double mappingProgress;
     private double mappingLiveDepth;
@@ -181,7 +184,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
             IsConnected && !IsBusy && !rateTestActive && !IsGuidedLocked && !IsMappingRunning && !IsGameMode && !Recording.IsRecording);
         StepUpCommand = new RelayCommand(() => Editor.CycleStep(1));
         StepDownCommand = new RelayCommand(() => Editor.CycleStep(-1));
-        StartGuidedCommand = new AsyncCommand(StartGuidedAsync, () => CanStartGuided && guidedResult is null);
+        StartGuidedCommand = new AsyncCommand(StartGuidedAsync, () => CanStartGuided && guidedResult is null && HasSelectedGuidedBoards);
         SkipGuidedKeyCommand = new RelayCommand(SkipGuidedKey, () => guidedSession is not null);
         FinishGuidedKeyCommand = new RelayCommand(FinishGuidedKey, () => guidedSession?.CanFinishCurrentKeyEarly == true);
         CancelGuidedCommand = new AsyncCommand(CancelGuidedAsync, () => IsGuidedRunning && !IsBusy);
@@ -189,6 +192,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         DiscardGuidedResultCommand = new AsyncCommand(DiscardGuidedResultAsync, () => !IsBusy && !IsGuidedRunning && (guidedResult is not null || guidedTrial is not null));
         VerifyGuidedCommand = new AsyncCommand(VerifyGuidedAsync, () => CanStartGuided && guidedResult?.MeasuredCount > 0);
         RetryGuidedCommand = new AsyncCommand(RetryGuidedAsync, () => CanStartGuided && FailedGuidedKeys().Count > 0);
+        ResetGuidedKeyPreferencesCommand = new RelayCommand(ResetGuidedKeyPreferences, () => CanEditGuidedResult && HasGuidedKeyPreferenceOverrides);
         StartMappingCommand = new AsyncCommand(StartMappingAsync, () => IsConnected && !IsBusy && mappingCancellation is null && !IsGuidedLocked && !IsStreaming && !IsGameMode);
         SkipMappingKeyCommand = new RelayCommand(SkipMappingKey, () => mappingSession is not null);
         FinishMappingKeyCommand = new RelayCommand(FinishMappingKey, () => mappingSession?.CanFinishCurrentKeyEarly == true);
@@ -196,12 +200,20 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         TouchManifest.Validate();
         WireEditor();
         Editor.MappingChanged += (_, _) => OnMappingChanged();
+        foreach (var choice in GuidedBoardChoices) choice.PropertyChanged += OnGuidedBoardChoiceChanged;
         ResetMappingHistory();
         RefreshPorts();
         Telemetry.ApplyThresholds(applied);
         NumericInputNotifier.InvalidNumberEntered += OnInvalidNumericInput;
-        Localizer.Instance.LanguageChanged += (_, _) => RaiseLocalized();
+        Localizer.Instance.LanguageChanged += OnLanguageChanged;
+        ThemeManager.Instance.ThemeChanged += OnThemeChanged;
     }
+
+    private void OnGuidedBoardChoiceChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => RefreshCommands();
+
+    private void OnLanguageChanged(object? sender, EventArgs args) => RaiseLocalized();
+
+    private void OnThemeChanged(object? sender, EventArgs args) => Editor.RaiseThemeChanged();
 
     // 语言切换时重抛所有依赖语言的属性，让界面刷新
     private void RaiseLocalized()
@@ -213,6 +225,10 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         OnPropertyChanged(nameof(CalibrationHeadline));
         OnPropertyChanged(nameof(GuidedLiveDepthLabel));
         OnPropertyChanged(nameof(GuidedVerificationLabel));
+        OnPropertyChanged(nameof(GuidedStartBlocker));
+        Editor.RaiseLocalized();
+        Telemetry.RaiseLocalized();
+        McpGuide.RaiseLocalized();
         SignalChart.RaiseLocalized();
         // 必须让 RecordingModel 自己重抛：绑定 Recording.StatusLabel 是订阅子对象的 PropertyChanged，
         // 在父 VM 上抛 "Recording.StatusLabel" 这个名字没有任何监听者（界面上会残留旧语言文案）。
@@ -220,6 +236,8 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         Recording.RaiseLocalized();
         OnPropertyChanged(nameof(RateTestResult));
         foreach (var board in GuidedBoardChoices) board.RaiseLocalized();
+        foreach (var board in GuidedBoards) board.RaiseLocalized();
+        foreach (var key in GuidedKeys) key.RaiseLocalized();
         OnPropertyChanged(nameof(MappingLiveDepthLabel));
         OnPropertyChanged(nameof(McpServeLabel));
         OnPropertyChanged(nameof(McpToggleLabel));
@@ -260,6 +278,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     public ICommand DiscardGuidedResultCommand { get; }
     public ICommand VerifyGuidedCommand { get; }
     public ICommand RetryGuidedCommand { get; }
+    public ICommand ResetGuidedKeyPreferencesCommand { get; }
     public ICommand StartMappingCommand { get; }
     public ICommand SkipMappingKeyCommand { get; }
     public ICommand FinishMappingKeyCommand { get; }
@@ -285,13 +304,40 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     public ObservableCollection<GuidedBoardPreview> GuidedBoards { get; } = [];
     public ObservableCollection<GuidedKeyPreview> GuidedKeys { get; } = [];
     private readonly Dictionary<int, int> keyTriggerPercents = [];
+    public bool HasGuidedKeyPreferenceOverrides => keyTriggerPercents.Count > 0;
+
+    private void InvalidatePassedGuidedVerification()
+    {
+        if (guidedVerification?.Passed != true) return;
+        guidedVerification = null;
+        foreach (var preview in GuidedKeys) preview.VerificationReason = null;
+        OnPropertyChanged(nameof(GuidedVerificationLabel));
+        RefreshCommands();
+    }
+
+    private void ResetGuidedKeyPreferences()
+    {
+        if (keyTriggerPercents.Count == 0) return;
+        keyTriggerPercents.Clear();
+        InvalidatePassedGuidedVerification();
+        OnPropertyChanged(nameof(HasGuidedKeyPreferenceOverrides));
+        OnPropertyChanged(nameof(CurrentKeyTriggerPercent));
+        if (guidedResult is not null && !IsGuidedRunning) RecomputeGuidedResult();
+        RefreshCommands();
+    }
 
     public int GetKeyTriggerPercent(int keyIndex) =>
         keyTriggerPercents.TryGetValue(keyIndex, out var p) ? p : guidedTriggerPercent;
 
     public void SetKeyTriggerPercent(int keyIndex, int percent)
     {
-        keyTriggerPercents[keyIndex] = Math.Clamp(percent, 20, 90);
+        var clamped = Math.Clamp(percent, 20, 90);
+        if (keyTriggerPercents.TryGetValue(keyIndex, out var existing) && existing == clamped) return;
+        if (!keyTriggerPercents.ContainsKey(keyIndex) && clamped == guidedTriggerPercent) return;
+        if (clamped == guidedTriggerPercent) keyTriggerPercents.Remove(keyIndex);
+        else keyTriggerPercents[keyIndex] = clamped;
+        InvalidatePassedGuidedVerification();
+        OnPropertyChanged(nameof(HasGuidedKeyPreferenceOverrides));
         if (guidedSession?.CurrentTarget?.KeyIndex == keyIndex)
         {
             OnPropertyChanged(nameof(CurrentKeyTriggerPercent));
@@ -300,6 +346,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         {
             RecomputeGuidedResult();
         }
+        RefreshCommands();
     }
 
     public double GetKeyTriggerRatio(int keyIndex) => GetKeyTriggerPercent(keyIndex) / 100.0;
@@ -309,7 +356,10 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         get => guidedTriggerPercent;
         set
         {
-            guidedTriggerPercent = Math.Clamp(value, 20, 90);
+            var clamped = Math.Clamp(value, 20, 90);
+            if (guidedTriggerPercent == clamped) return;
+            guidedTriggerPercent = clamped;
+            InvalidatePassedGuidedVerification();
             OnPropertyChanged();
             OnPropertyChanged(nameof(GuidedTriggerRatio));
             OnPropertyChanged(nameof(CurrentKeyTriggerPercent));
@@ -419,10 +469,19 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     /// <summary>从 MCP 指定端口时用：设置下拉框再走 GUI 的完整连接流程。</summary>
     internal void SelectPort(string port) => SelectedPort = port;
 
+    private void EnsureMcpIdleForCommand()
+    {
+        EnsureGuidedNotLocked();
+        if (IsBusy) throw new InvalidOperationException("the GUI is busy with another operation");
+        if (IsStreaming || IsGameMode || IsMappingRunning || IsCalibrating)
+            throw new InvalidOperationException("the GUI is busy with an active stream, game mode, mapping auto-learn, or calibration; stop it first");
+    }
+
     /// <summary>MCP 改板参数：直接改编辑器，界面和「未应用」标记同步变化。</summary>
     internal void McpStageBoard(int boardIndex, BoardEdit edit)
     {
         EnsureGuidedNotLocked();
+        if (IsBusy) throw new InvalidOperationException("the GUI is busy with another operation");
         var board = Editor.Boards[boardIndex];
         if (edit.BaseThreshold is { } baseThreshold) board.BaseThreshold = baseThreshold;
         if (edit.SensOffset is { } sensOffset) board.SensOffset = sensOffset;
@@ -437,6 +496,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     internal void McpStageElectrode(int keyIndex, int offset)
     {
         EnsureGuidedNotLocked();
+        if (IsBusy) throw new InvalidOperationException("the GUI is busy with another operation");
         Editor.Electrodes[keyIndex].Offset = offset;
         MarkDirty();
     }
@@ -445,29 +505,39 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     internal void McpStageMapping(int keyIndex, int boardSlot, int channel, bool swap)
     {
         EnsureGuidedNotLocked();
+        if (IsBusy) throw new InvalidOperationException("the GUI is busy with another operation");
         var mapping = McpMapping.Change(Editor.CurrentMapping(), keyIndex, boardSlot, channel, swap);
         // GUI 这边还要把「组序 → 板槽位」的排布带上：按键序写入映射，槽位保持现状。
         Editor.LoadMapping(mapping, Editor.CurrentSlots());
     }
 
-    /// <summary>MCP 读遥测：复用 GUI 的那条串口。界面正在流式输出时拒绝，避免两路读循环互相抢帧。</summary>
+    /// <summary>MCP 读遥测：复用 GUI 的那条串口。界面正在流式输出或忙时拒绝，避免两路读循环互相抢帧。</summary>
     internal async Task<string> McpReadTelemetryAsync(TelemetryRequest request, CancellationToken cancellationToken)
     {
-        EnsureGuidedNotLocked();
+        EnsureMcpIdleForCommand();
         if (transport is null) throw new InvalidOperationException("not connected; call connect first");
-        if (IsStreaming || IsGameMode) throw new InvalidOperationException(
-            "the GUI is already streaming; stop the debug stream / game mode in the app first");
-        // 用「已应用」的配置解析通道→键名：GUI 里可能有未应用的暂存修改，
-        // 但遥测来自板子上正在跑的配置，对齐它才不会错位。
-        var report = new TelemetryAccumulator(applied, request);
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(request.DurationMs);
+        IsBusy = true;
         try
         {
-            await transport.StreamDebugEventsAsync(100, sample => report.Add(sample.Frame), _ => { }, cts.Token, _ => { });
+            // 用「已应用」的配置解析通道→键名：GUI 里可能有未应用的暂存修改，
+            // 但遥测来自板子上正在跑的配置，对齐它才不会错位。
+            var report = new TelemetryAccumulator(applied, request);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(request.DurationMs);
+            try
+            {
+                await transport.StreamDebugEventsAsync(100, sample => report.Add(sample.Frame), _ => { }, cts.Token, _ => { });
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+            if (transport?.State == TransportState.Disconnected) await MarkTransportLostAsync();
+            return JsonSerializer.Serialize(report.ToJson(request.DurationMs));
         }
-        catch (OperationCanceledException) { }
-        return JsonSerializer.Serialize(report.ToJson(request.DurationMs));
+        catch (Exception)
+        {
+            if (transport?.State == TransportState.Disconnected) await MarkTransportLostAsync();
+            throw;
+        }
+        finally { IsBusy = false; }
     }
 
     public void MarkDirty()
@@ -491,19 +561,33 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     public Task RunStartGuidedForTestAsync() => StartGuidedAsync();
     public Task RunCancelGuidedForTestAsync() => CancelGuidedAsync();
     public Task RunVerifyGuidedForTestAsync() => VerifyGuidedAsync();
+    public Task RunRetryGuidedForTestAsync() => RetryGuidedAsync();
     public Task RunDiscardGuidedForTestAsync() => DiscardGuidedResultAsync();
+    public Task<ConfigBlob> RunMcpApplyForTestAsync(CancellationToken ct = default) => McpApplyAsync(ct);
+    public Task RunMcpSaveForTestAsync(CancellationToken ct = default) => McpSaveAsync(ct);
+    public Task<string> RunMcpReadTelemetryForTestAsync(TelemetryRequest request, CancellationToken ct = default) => McpReadTelemetryAsync(request, ct);
     public void PushGuidedFrameForTest(DebugFrame frame) => OnGuidedFrame(new DebugFrameEvent(0, frame, DateTimeOffset.UtcNow));
 
     // MCP 也是走这两条路径（GUI 里的「连接 / 断开」按钮），所以进度、错误提示、
     // 状态灯都和手工操作完全一致，AI 做的每一步在界面上都看得见。
-    internal Task McpConnectAsync() => ConnectAsync();
-    internal Task McpDisconnectAsync() => DisconnectAsync();
+    internal Task McpConnectAsync(CancellationToken cancellationToken = default)
+    {
+        if (IsBusy) throw new InvalidOperationException("the GUI is busy with another operation");
+        return ConnectAsync(cancellationToken);
+    }
+    internal Task McpDisconnectAsync(CancellationToken cancellationToken = default)
+    {
+        if (IsBusy) throw new InvalidOperationException("the GUI is busy with another operation");
+        return DisconnectAsync(cancellationToken);
+    }
 
-    private async Task ConnectAsync()
+    private Task ConnectAsync() => ConnectAsync(CancellationToken.None);
+
+    private async Task ConnectAsync(CancellationToken cancellationToken)
     {
         connectCancellation = new CancellationTokenSource();
         // 整体超时兜底：即使某步卡住也不会永久挂起（用户仍可用“取消”即时中断）。
-        using var overall = CancellationTokenSource.CreateLinkedTokenSource(connectCancellation.Token);
+        using var overall = CancellationTokenSource.CreateLinkedTokenSource(connectCancellation.Token, cancellationToken);
         overall.CancelAfter(TimeSpan.FromSeconds(10));
         var token = overall.Token;
         IsBusy = true; Status = ConnectionStatus.Connecting; StatusMessage = Localizer.Instance["Msg.Opening"]; RefreshCommands();
@@ -546,13 +630,21 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
                 var local = await ConfigJsonStore.LoadAsync(path);
                 persisted = local.Config;
                 HasConflict = ConfigJsonStore.IsConflict(local, identity, applied);
-        OnPropertyChanged(nameof(ConflictLabel));
-        OnPropertyChanged(nameof(ToastMessage));
+                OnPropertyChanged(nameof(ConflictLabel));
+                OnPropertyChanged(nameof(ToastMessage));
             }
             if (!HasConflict) await ConfigJsonStore.SaveAtomicAsync(path, new ConfigDocument(identity, applied, new ConfigStatus(false, false)));
             Status = ConnectionStatus.Connected; StatusMessage = HasConflict ? Localizer.Instance["Msg.ConnectedConflict"] : Localizer.Instance["Msg.Connected"];
         }
-        catch (OperationCanceledException) { Status = ConnectionStatus.Disconnected; StatusMessage = connectCancellation.IsCancellationRequested ? Localizer.Instance["Msg.ConnectCancelled"] : Localizer.Instance["Msg.ConnectTimedOut"]; await DisconnectTransportAsync(); }
+        catch (OperationCanceledException)
+        {
+            Status = ConnectionStatus.Disconnected;
+            StatusMessage = (connectCancellation.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+                ? Localizer.Instance["Msg.ConnectCancelled"]
+                : Localizer.Instance["Msg.ConnectTimedOut"];
+            await DisconnectTransportAsync();
+            if (cancellationToken.IsCancellationRequested) throw new OperationCanceledException(cancellationToken);
+        }
         catch (NotSupportedException ex) { Status = ConnectionStatus.Unsupported; StatusMessage = ex.Message; await DisconnectTransportAsync(); }
         catch (Exception ex) { Status = ConnectionStatus.Error; StatusMessage = UserMessage(ex); await DisconnectTransportAsync(); }
         finally { connectCancellation.Dispose(); connectCancellation = null; IsBusy = false; RefreshCommands(); }
@@ -565,7 +657,9 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         await Task.CompletedTask;
     }
 
-    private async Task DisconnectAsync()
+    private Task DisconnectAsync() => DisconnectAsync(CancellationToken.None);
+
+    private async Task DisconnectAsync(CancellationToken cancellationToken)
     {
         IsBusy = true;
         StatusMessage = Localizer.Instance["Msg.Disconnecting"];
@@ -576,24 +670,20 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
             await EndGuidedStreamAsync();
             if (guidedTrial is not null) await RestoreGuidedTrialAsync();
             await StopStreamAsync();
-            if (gameCancellation is not null)
-            {
-                gameCancellation.Cancel();
-                gameCancellation = null;
-            }
+            await StopGameStreamCoreAsync();
             if (calibrationCancellation is not null)
             {
                 calibrationCancellation.Cancel();
-                calibrationCancellation = null;
             }
             mappingSession = null;
-            EndMappingStream();
+            await EndMappingStreamAsync();
 
             if (workflow is not null)
             {
                 try
                 {
-                    using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    cts.CancelAfter(TimeSpan.FromMilliseconds(500));
                     await workflow.RequestAsync(ProtocolConstants.FrameType.ExitConfig, [], cts.Token);
                 }
                 catch { }
@@ -615,13 +705,12 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     private async Task ApplyAsync()
     {
         IsBusy = true; StatusMessage = Localizer.Instance["Msg.Applying"];
-        try { await McpApplyAsync(CancellationToken.None); StatusMessage = Localizer.Instance["Msg.Applied"]; }
+        try { await ApplyCoreAsync(CancellationToken.None); StatusMessage = Localizer.Instance["Msg.Applied"]; }
         catch (Exception ex) { ReportCommandFailure(Localizer.Instance["Msg.ApplyFailed"], ex); }
         finally { IsBusy = false; }
     }
 
-    /// <summary>GUI 与 MCP 共用的应用路径；失败时抛出，由调用方决定怎么呈现。</summary>
-    internal async Task<ConfigBlob> McpApplyAsync(CancellationToken cancellationToken)
+    private async Task<ConfigBlob> ApplyCoreAsync(CancellationToken cancellationToken)
     {
         EnsureGuidedNotLocked();
         if (workflow is null) throw new InvalidOperationException("not connected");
@@ -630,13 +719,27 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         return applied;
     }
 
+    /// <summary>MCP 入口：检查界面空闲并加 IsBusy 锁，避免与界面流/操作并发碰撞。</summary>
+    internal async Task<ConfigBlob> McpApplyAsync(CancellationToken cancellationToken)
+    {
+        EnsureMcpIdleForCommand();
+        IsBusy = true;
+        try { return await ApplyCoreAsync(cancellationToken); }
+        catch (Exception)
+        {
+            if (transport?.State == TransportState.Disconnected) await MarkTransportLostAsync();
+            throw;
+        }
+        finally { IsBusy = false; }
+    }
+
     private async Task SaveAsync()
     {
         IsBusy = true; StatusMessage = Localizer.Instance["Msg.Saving"];
         var deviceSaved = false;
         try
         {
-            var outcome = await McpSaveAsync(CancellationToken.None);
+            var outcome = await SaveCoreAsync(CancellationToken.None);
             deviceSaved = outcome.DeviceSaved;
             if (outcome.MirrorError is not null) throw outcome.MirrorError;
             StatusMessage = Localizer.Instance["Msg.Saved"];
@@ -650,7 +753,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     /// EEPROM 失败直接抛（板子确实没存）；镜像失败通过 <see cref="SaveOutcome.MirrorError"/> 返回，
     /// 因为此时板子已经存好了，不该报成“保存失败”。
     /// </summary>
-    internal async Task<SaveOutcome> McpSaveAsync(CancellationToken cancellationToken)
+    private async Task<SaveOutcome> SaveCoreAsync(CancellationToken cancellationToken)
     {
         EnsureGuidedNotLocked();
         if (workflow is null) throw new InvalidOperationException("not connected; call connect first");
@@ -663,6 +766,19 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
             return new SaveOutcome(true, null);
         }
         catch (Exception ex) { return new SaveOutcome(true, ex); }
+    }
+
+    internal async Task<SaveOutcome> McpSaveAsync(CancellationToken cancellationToken)
+    {
+        EnsureMcpIdleForCommand();
+        IsBusy = true;
+        try { return await SaveCoreAsync(cancellationToken); }
+        catch (Exception)
+        {
+            if (transport?.State == TransportState.Disconnected) await MarkTransportLostAsync();
+            throw;
+        }
+        finally { IsBusy = false; }
     }
 
     internal readonly record struct SaveOutcome(bool DeviceSaved, Exception? MirrorError);
@@ -879,16 +995,22 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         OnPropertyChanged(nameof(IsGameMode));
         OnPropertyChanged(nameof(IsGameModeActive));
         OnPropertyChanged(nameof(CanToggleGameMode));
-        foreach (var command in new[] { RefreshPortsCommand, ConnectCommand, DisconnectCommand, CancelConnectCommand, ApplyCommand, SaveCommand, ReadbackCommand, RestoreDefaultsCommand, UseDeviceCommand, UseLocalCommand, CalibrateCommand, CancelCalibrationCommand, StartStreamCommand, StopStreamCommand, GameModeCommand, StopGameModeCommand, StartGuidedCommand, SkipGuidedKeyCommand, FinishGuidedKeyCommand, CancelGuidedCommand, ApplyGuidedResultCommand, DiscardGuidedResultCommand, VerifyGuidedCommand, RetryGuidedCommand, StartMappingCommand, SkipMappingKeyCommand, FinishMappingKeyCommand, CancelMappingCommand, UndoMappingCommand, RedoMappingCommand, FillBoardsCommand, RollbackMappingCommand, ToggleMcpServeCommand, FlashFirmwareCommand, StartRecordingCommand, StopRecordingCommand, OpenRecordingFolderCommand, RateTestCommand })
+        foreach (var command in new[] { RefreshPortsCommand, ConnectCommand, DisconnectCommand, CancelConnectCommand, ApplyCommand, SaveCommand, ReadbackCommand, RestoreDefaultsCommand, UseDeviceCommand, UseLocalCommand, CalibrateCommand, CancelCalibrationCommand, StartStreamCommand, StopStreamCommand, GameModeCommand, StopGameModeCommand, StartGuidedCommand, SkipGuidedKeyCommand, FinishGuidedKeyCommand, CancelGuidedCommand, ApplyGuidedResultCommand, DiscardGuidedResultCommand, VerifyGuidedCommand, RetryGuidedCommand, ResetGuidedKeyPreferencesCommand, StartMappingCommand, SkipMappingKeyCommand, FinishMappingKeyCommand, CancelMappingCommand, UndoMappingCommand, RedoMappingCommand, FillBoardsCommand, RollbackMappingCommand, ToggleMcpServeCommand, FlashFirmwareCommand, StartRecordingCommand, StopRecordingCommand, OpenRecordingFolderCommand, RateTestCommand })
         {
             if (command is AsyncCommand asyncCommand) asyncCommand.Refresh();
             else if (command is RelayCommand relayCommand) relayCommand.Refresh();
         }
         OnPropertyChanged(nameof(IsGuidedRunning));
+        OnPropertyChanged(nameof(IsGuidedVerifying));
         OnPropertyChanged(nameof(ShowGuidedIntro));
         OnPropertyChanged(nameof(HasGuidedResult));
         OnPropertyChanged(nameof(IsGuidedLocked));
         OnPropertyChanged(nameof(CanEditGuidedSelection));
+        OnPropertyChanged(nameof(CanEditGuidedResult));
+        OnPropertyChanged(nameof(HasSelectedGuidedBoards));
+        OnPropertyChanged(nameof(HasGuidedStartBlocker));
+        OnPropertyChanged(nameof(GuidedStartBlocker));
+        OnPropertyChanged(nameof(HasGuidedKeyPreferenceOverrides));
         OnPropertyChanged(nameof(GuidedVerificationLabel));
         OnPropertyChanged(nameof(IsMappingRunning));
         OnPropertyChanged(nameof(ShowMappingIntro));
@@ -930,16 +1052,42 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         ClearCalibrationResult();
         try
         {
-            await McpCalibrateAsync(events, calibrationCancellation.Token);
+            await CalibrateCoreAsync(events, calibrationCancellation.Token);
         }
-        catch (OperationCanceledException) { CalibrationProgress = 0; CalibrationLabel = calibrationCancellation?.IsCancellationRequested == true ? Localizer.Instance["Cal.Cancelled"] : Localizer.Instance["Cal.TimedOut"]; }
-        catch (Exception ex) { CalibrationProgress = 0; CalibrationLabel = Localizer.Instance["Cal.Failed"] + UserMessage(ex); }
+        catch (OperationCanceledException)
+        {
+            CalibrationProgress = 0;
+            CalibrationLabel = calibrationCancellation?.IsCancellationRequested == true ? Localizer.Instance["Cal.Cancelled"] : Localizer.Instance["Cal.TimedOut"];
+            if (transport?.State == TransportState.Disconnected) await MarkTransportLostAsync();
+        }
+        catch (Exception ex)
+        {
+            CalibrationProgress = 0;
+            CalibrationLabel = Localizer.Instance["Cal.Failed"] + UserMessage(ex);
+            if (transport?.State == TransportState.Disconnected) await MarkTransportLostAsync();
+        }
         finally { calibrationCancellation.Dispose(); calibrationCancellation = null; IsBusy = false; RefreshCommands(); }
+    }
+
+    internal async Task<(CalibrationStatus Status, CalibrationReason Reason)> McpCalibrateAsync(IEventRequestClient events, CancellationToken cancellationToken)
+    {
+        EnsureMcpIdleForCommand();
+        IsBusy = true;
+        try
+        {
+            return await CalibrateCoreAsync(events, cancellationToken);
+        }
+        catch (Exception)
+        {
+            if (transport?.State == TransportState.Disconnected) await MarkTransportLostAsync();
+            throw;
+        }
+        finally { IsBusy = false; }
     }
 
     /// <summary>GUI 与 MCP 共用的校准路径。MCP 调用时不带 <c>calibrationCancellation</c>
     /// （那是界面「取消」按钮的通道），失败直接抛给调用方。</summary>
-    internal async Task<(CalibrationStatus Status, CalibrationReason Reason)> McpCalibrateAsync(IEventRequestClient events, CancellationToken cancellationToken)
+    private async Task<(CalibrationStatus Status, CalibrationReason Reason)> CalibrateCoreAsync(IEventRequestClient events, CancellationToken cancellationToken)
     {
         EnsureGuidedNotLocked();
         var previous = applied;
@@ -1119,7 +1267,13 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     private async Task StopStreamAsync()
     {
         streamCancellation?.Cancel();
-        if (debugStreamTask is not null) await debugStreamTask;
+        var task = debugStreamTask;
+        if (task is not null)
+        {
+            try { await task; }
+            catch { }
+            if (ReferenceEquals(debugStreamTask, task)) debugStreamTask = null;
+        }
     }
 
     // ---- 分板引导校准：采集 → 安全范围求解 → RAM 试用 → 硬件验证 → 显式采纳 ----
@@ -1128,6 +1282,8 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         if (!CanStartGuided) { StatusMessage = Localizer.Instance["Guided.ApplyFirst"]; return; }
         var targets = BuildGuidedTargets();
         if (targets.Count == 0) { StatusMessage = Localizer.Instance["Guided.NoTargets"]; return; }
+        keyTriggerPercents.Clear();
+        OnPropertyChanged(nameof(HasGuidedKeyPreferenceOverrides));
         guidedSource = ConfigBlob.Decode(applied.Encode());
         guidedScope = targets;
         guidedMeasurements.Clear();
@@ -1253,6 +1409,13 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
                         missed, (falseTouches & (1UL << input.KeyIndex)) != 0,
                         verified?.ReleaseStuck == true, verified?.ReleaseUpper ?? 0);
                 }
+                if (!guidedVerification.Passed && guidedSource is not null && guidedMeasurements.Count > 0)
+                {
+                    guidedResult = GuidedCalibrationAlgorithm.Compute(
+                        guidedMeasurements.Values.OrderBy(i => i.KeyIndex).ToArray(),
+                        guidedSource,
+                        GetKeyTriggerRatio);
+                }
                 PublishGuidedResult();
             }
             else
@@ -1289,9 +1452,15 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     private async Task EndGuidedStreamAsync()
     {
         var source = guidedCancellation;
+        var task = guidedStreamTask;
         source?.Cancel();
-        if (guidedStreamTask is not null) await guidedStreamTask;
+        if (task is not null)
+        {
+            try { await task; }
+            catch { }
+        }
         if (ReferenceEquals(guidedCancellation, source)) guidedCancellation = null;
+        if (ReferenceEquals(guidedStreamTask, task)) guidedStreamTask = null;
         source?.Dispose();
         foreach (var key in TouchKeys) key.IsPressed = false;
     }
@@ -1303,15 +1472,17 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         var preserveSelection = (guidedVerifying || GuidedKeys.Count > 0);
         GuidedBoards.Clear(); GuidedKeys.Clear();
         foreach (var board in guidedResult!.Boards)
-            GuidedBoards.Add(new GuidedBoardPreview(board) { Adopt = !preserveSelection || selectedBoards.Contains(board.BoardIndex) });
+        {
+            var boardPreview = new GuidedBoardPreview(board) { Adopt = !preserveSelection || selectedBoards.Contains(board.BoardIndex) };
+            boardPreview.AdoptChanged += _ => { InvalidatePassedGuidedVerification(); RefreshCommands(); };
+            GuidedBoards.Add(boardPreview);
+        }
         foreach (var key in guidedResult.Keys)
         {
-            var preview = new GuidedKeyPreview(key, GetKeyTriggerPercent(key.KeyIndex));
-            preview.TriggerPercentChanged += p =>
-            {
-                SetKeyTriggerPercent(p.Outcome.KeyIndex, p.TriggerPercent);
-            };
-            if (preserveSelection) preview.Adopt = selectedKeys.Contains(key.KeyIndex);
+            var preview = new GuidedKeyPreview(key, GetKeyTriggerPercent(key.KeyIndex), trackLanguageWeakly: false);
+            if (preserveSelection) preview.Adopt = key.Status == GuidedKeyStatus.Measured && selectedKeys.Contains(key.KeyIndex);
+            preview.TriggerPercentChanged += p => SetKeyTriggerPercent(p.Outcome.KeyIndex, p.TriggerPercent);
+            preview.AdoptChanged += _ => { InvalidatePassedGuidedVerification(); RefreshCommands(); };
             var verification = guidedVerification?.Keys.FirstOrDefault(k => k.KeyIndex == key.KeyIndex);
             if (verification is not null) preview.VerificationReason = verification.ReasonKey;
             GuidedKeys.Add(preview);
@@ -1341,12 +1512,15 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         foreach (var key in guidedResult.Keys)
         {
             var preview = GuidedKeys.FirstOrDefault(k => k.Outcome.KeyIndex == key.KeyIndex);
-            preview?.UpdateOutcome(key);
+            if (preview is null) continue;
+            preview.UpdateOutcome(key);
+            preview.SyncTriggerPercent(GetKeyTriggerPercent(key.KeyIndex));
         }
         var measured = guidedResult.MeasuredCount;
         var failed = guidedResult.FailedCount;
         GuidedHeadline = string.Format(Localizer.Instance["Guided.Headline"], measured, guidedResult.Keys.Count, failed);
         OnPropertyChanged(nameof(GuidedHeadline));
+        RefreshCommands();
     }
 
     private void SkipGuidedKey()
@@ -1375,6 +1549,8 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
             if (guidedTrial is not null && !await RestoreGuidedTrialAsync()) return;
             guidedVerifying = false;
             guidedVerification = null;
+            foreach (var preview in GuidedKeys) preview.VerificationReason = null;
+            if (guidedResult is not null) RecomputeGuidedResult();
             GuidedStepLabel = Localizer.Instance["Guided.Cancelled"];
             StatusMessage = Localizer.Instance["Guided.Cancelled"];
         }
@@ -1396,6 +1572,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         guidedResult = null;
         guidedSource = null;
         guidedMeasurements.Clear();
+        keyTriggerPercents.Clear();
         guidedVerification = null;
         GuidedBoards.Clear(); GuidedKeys.Clear();
         guidedProgress = 0; guidedKeyProgress = 0; guidedLiveDepth = 0;
@@ -1405,6 +1582,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         OnPropertyChanged(nameof(CurrentKeyLabel));
         OnPropertyChanged(nameof(HasCurrentKey));
         OnPropertyChanged(nameof(CurrentKeyTriggerPercent));
+        OnPropertyChanged(nameof(HasGuidedKeyPreferenceOverrides));
         RefreshCommands();
     }
 
@@ -1442,17 +1620,39 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
 
     private void StreamForMapping()
     {
-        var token = mappingCancellation!.Token;
-        _ = Task.Run(async () =>
+        var source = mappingCancellation!;
+        var token = source.Token;
+        mappingStreamTask = Task.Run(async () =>
         {
+            string? error = null;
             try
             {
-                await transport!.StreamDebugEventsAsync(ProtocolConstants.DefaultStreamRateHz, OnMappingFrame, _ => { }, token,
-                    info => Telemetry.SetAcceptedRate(info.AcceptedRateHz, info.ActualRateHz));
+                await transport!.StreamDebugEventsAwaitedAsync(ProtocolConstants.DefaultStreamRateHz,
+                    async sample => await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        if (!token.IsCancellationRequested && ReferenceEquals(mappingCancellation, source))
+                            OnMappingFrame(sample);
+                    }, DispatcherPriority.Background),
+                    _ => Task.CompletedTask,
+                    token,
+                    async info => await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        if (ReferenceEquals(mappingCancellation, source))
+                            Telemetry.SetAcceptedRate(info.AcceptedRateHz, info.ActualRateHz);
+                    }));
             }
             catch (OperationCanceledException) { }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException) { }
-        }, token);
+            catch (Exception ex) { error = UserMessage(ex); }
+
+            if (error is not null)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (ReferenceEquals(mappingCancellation, source) && mappingSession is not null)
+                        _ = FailMappingCaptureAsync(error);
+                });
+            }
+        });
     }
 
     private void OnMappingFrame(DebugFrameEvent sample)
@@ -1472,24 +1672,18 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         mappingPreviousRawMs = sample.Frame.TimestampMs;
         session.PushFrame(mappingLastFrameMs, sample.Frame.Filtered, sample.Frame.Baseline);
         UpdateMappingUi(session);
-        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-        {
-            for (var i = 0; i < TouchKeys.Count; i++) TouchKeys[i].IsPressed = (sample.Frame.TouchBits & (1UL << i)) != 0;
-        });
+        for (var i = 0; i < TouchKeys.Count; i++) TouchKeys[i].IsPressed = (sample.Frame.TouchBits & (1UL << i)) != 0;
     }
 
     private void UpdateMappingUi(MappingLearnSession session)
     {
-        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-        {
-            if (!ReferenceEquals(mappingSession, session)) return;
-            MappingProgress = session.TotalProgress;
-            MappingLiveDepth = session.LiveDepth;
-            MappingStepLabel = DescribeMappingStep(session);
-            (SkipMappingKeyCommand as RelayCommand)?.Refresh();
-            (FinishMappingKeyCommand as RelayCommand)?.Refresh();
-            if (session.IsComplete) CompleteMapping();
-        });
+        if (!ReferenceEquals(mappingSession, session)) return;
+        MappingProgress = session.TotalProgress;
+        MappingLiveDepth = session.LiveDepth;
+        MappingStepLabel = DescribeMappingStep(session);
+        (SkipMappingKeyCommand as RelayCommand)?.Refresh();
+        (FinishMappingKeyCommand as RelayCommand)?.Refresh();
+        if (session.IsComplete) _ = CompleteMappingAsync();
     }
 
     private string DescribeMappingStep(MappingLearnSession session)
@@ -1502,31 +1696,64 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
             session.CurrentIndex + 1, Editor.KeyMappings.Count);
     }
 
-    private void CompleteMapping()
+    private async Task CompleteMappingAsync()
     {
         var session = mappingSession;
         if (session is null) return;
         mappingSession = null;
-        EndMappingStream();
-        var current = Editor.ToConfig();
-        var (mapping, _) = session.ApplyTo(current.Mapping);
-        Editor.Update(current with { KeyMap = mapping });
-        WireEditor();
-        MarkDirty();
-        ResetMappingHistory();
-        Telemetry.ApplyThresholds(Editor.ToConfig());
-        MappingHeadline = string.Format(Localizer.Instance["Mapping.Headline"], session.DetectedCount, session.Outcomes.Count, session.UndetectedCount);
-        MappingStepLabel = Localizer.Instance["Mapping.Done"];
-        StatusMessage = Localizer.Instance["Mapping.Applied"];
-        OnPropertyChanged(nameof(HasMappingConflict));
-        RefreshCommands();
-        Telemetry.RecordEvent(session.UndetectedCount > 0 ? "WARN" : "INFO", Localizer.Instance["Mapping.LogPrefix"] + " " + MappingHeadline);
+        IsBusy = true;
+        try
+        {
+            await EndMappingStreamAsync();
+            var current = Editor.ToConfig();
+            var (mapping, _) = session.ApplyTo(current.Mapping);
+            Editor.Update(current with { KeyMap = mapping });
+            WireEditor();
+            MarkDirty();
+            ResetMappingHistory();
+            Telemetry.ApplyThresholds(Editor.ToConfig());
+            MappingHeadline = string.Format(Localizer.Instance["Mapping.Headline"], session.DetectedCount, session.Outcomes.Count, session.UndetectedCount);
+            MappingStepLabel = Localizer.Instance["Mapping.Done"];
+            StatusMessage = Localizer.Instance["Mapping.Applied"];
+            OnPropertyChanged(nameof(HasMappingConflict));
+            Telemetry.RecordEvent(session.UndetectedCount > 0 ? "WARN" : "INFO", Localizer.Instance["Mapping.LogPrefix"] + " " + MappingHeadline);
+        }
+        finally
+        {
+            IsBusy = false;
+            RefreshCommands();
+        }
     }
 
-    private void EndMappingStream()
+    private async Task FailMappingCaptureAsync(string error)
     {
-        mappingCancellation?.Cancel();
-        mappingCancellation = null;
+        var wasBusy = IsBusy;
+        IsBusy = true;
+        try
+        {
+            mappingSession = null;
+            await EndMappingStreamAsync();
+            await MarkTransportLostAsync();
+            MappingStepLabel = error;
+            ReportCommandFailure(Localizer.Instance["Msg.TelemetryStopped"], new InvalidOperationException(error));
+        }
+        finally { IsBusy = wasBusy; RefreshCommands(); }
+    }
+
+    private async Task EndMappingStreamAsync()
+    {
+        var source = mappingCancellation;
+        var task = mappingStreamTask;
+        source?.Cancel();
+        if (task is not null)
+        {
+            try { await task; }
+            catch { }
+        }
+        if (ReferenceEquals(mappingCancellation, source)) mappingCancellation = null;
+        if (ReferenceEquals(mappingStreamTask, task)) mappingStreamTask = null;
+        source?.Dispose();
+        foreach (var key in TouchKeys) key.IsPressed = false;
     }
 
     private void SkipMappingKey()
@@ -1534,7 +1761,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         var session = mappingSession;
         if (session is null) return;
         session.SkipCurrentKey(session.CurrentTimestampMs);
-        if (session.IsComplete) CompleteMapping();
+        UpdateMappingUi(session);
     }
 
     private void FinishMappingKey()
@@ -1542,28 +1769,34 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         var session = mappingSession;
         if (session is null) return;
         session.FinishCurrentKeyEarly(session.CurrentTimestampMs);
-        if (session.IsComplete) CompleteMapping();
-        else RefreshCommands();
+        UpdateMappingUi(session);
     }
 
     private async Task CancelMappingAsync()
     {
-        mappingSession = null;
-        EndMappingStream();
-        MappingStepLabel = Localizer.Instance["Mapping.Cancelled"];
-        StatusMessage = Localizer.Instance["Mapping.Cancelled"];
-        RefreshCommands();
-        await Task.CompletedTask;
+        IsBusy = true;
+        try
+        {
+            mappingSession = null;
+            await EndMappingStreamAsync();
+            MappingStepLabel = Localizer.Instance["Mapping.Cancelled"];
+            StatusMessage = Localizer.Instance["Mapping.Cancelled"];
+        }
+        finally { IsBusy = false; RefreshCommands(); }
     }
 
     // GAME 模式：发 EXIT_CFG 让固件退出配置模式并以不受限速率输出 9 字节游戏帧（实测数百 Hz），
     // 直接驱动 34 键触摸反馈并显示实测帧率。停止时发 ENTER_CFG 把板子拉回 CONFIG_IDLE。
-    private async Task StartGameModeAsync()
+    private Task StartGameModeAsync() => gameStreamTask = RunGameModeAsync();
+
+    private async Task RunGameModeAsync()
     {
         if (transport is null || workflow is null) { StatusMessage = Localizer.Instance["Msg.StreamUnavailable"]; return; }
-        gameCancellation = new CancellationTokenSource();
-        gameFrameCount = 0; GameFrameRate = 0; gameRateWindowStart = DateTimeOffset.UtcNow;
-        var token = gameCancellation.Token;
+        using var source = new CancellationTokenSource();
+        gameCancellation = source;
+        Interlocked.Exchange(ref gameFrameCount, 0);
+        GameFrameRate = 0; gameRateWindowStart = DateTimeOffset.UtcNow;
+        var token = source.Token;
         IsBusy = true; RefreshCommands(); StatusMessage = Localizer.Instance["Msg.GameStarting"];
         try
         {
@@ -1578,13 +1811,20 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         catch (OperationCanceledException) { StatusMessage = Localizer.Instance["Msg.GameStopped"]; }
         catch (IOException ex) { await MarkTransportLostAsync(); StatusMessage = Localizer.Instance["Msg.GameFailed"] + UserMessage(ex); }
         catch (Exception ex) { if (transport?.State == TransportState.Disconnected) await MarkTransportLostAsync(); StatusMessage = Localizer.Instance["Msg.GameFailed"] + UserMessage(ex); }
-        finally { gameCancellation?.Dispose(); gameCancellation = null; IsBusy = false; GameFrameRate = 0; RefreshCommands(); }
+        finally
+        {
+            if (ReferenceEquals(gameCancellation, source)) gameCancellation = null;
+            foreach (var key in TouchKeys) key.IsPressed = false;
+            IsBusy = false;
+            GameFrameRate = 0;
+            RefreshCommands();
+        }
     }
 
     private void ApplyGameBits(ulong bits)
     {
         for (var i = 0; i < TouchKeys.Count; i++) TouchKeys[i].IsPressed = (bits & (1UL << i)) != 0;
-        gameFrameCount++;
+        Interlocked.Increment(ref gameFrameCount);
     }
 
     private async Task ReportGameRateAsync(CancellationToken token)
@@ -1602,15 +1842,29 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         }
     }
 
-    private async Task StopGameModeAsync()
+    private async Task StopGameStreamCoreAsync()
     {
         gameCancellation?.Cancel();
-        // 回到配置模式；容忍 AlreadyConfigured（板子可能仍在配置态）。
-        if (workflow is not null)
+        var task = gameStreamTask;
+        if (task is not null)
         {
-            try { await EnterConfigAsync(CancellationToken.None); } catch { }
+            try { await task; }
+            catch { }
+            if (ReferenceEquals(gameStreamTask, task)) gameStreamTask = null;
         }
-        await Task.CompletedTask;
+    }
+
+    private async Task StopGameModeAsync()
+    {
+        await StopGameStreamCoreAsync();
+        // 回到配置模式；容忍 AlreadyConfigured（板子可能仍在配置态）。
+        if (workflow is not null && IsConnected)
+        {
+            IsBusy = true;
+            try { await EnterConfigAsync(CancellationToken.None); }
+            catch (Exception ex) { ReportCommandFailure(Localizer.Instance["Msg.GameFailed"], ex); }
+            finally { IsBusy = false; RefreshCommands(); }
+        }
     }
 
     private async Task<ConfigBlob> ReadConfigAsync(CancellationToken cancellationToken = default)
@@ -1678,11 +1932,18 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         NumericInputNotifier.InvalidNumberEntered -= OnInvalidNumericInput;
+        Localizer.Instance.LanguageChanged -= OnLanguageChanged;
+        ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
+        foreach (var choice in GuidedBoardChoices) choice.PropertyChanged -= OnGuidedBoardChoiceChanged;
         toastCancellation?.Cancel(); toastCancellation?.Dispose(); connectCancellation?.Cancel();
-        calibrationCancellation?.Cancel(); streamCancellation?.Cancel(); gameCancellation?.Cancel(); mappingCancellation?.Cancel();
+        calibrationCancellation?.Cancel();
         await StopStreamAsync();
+        await StopGameStreamCoreAsync();
+        mappingSession = null;
+        await EndMappingStreamAsync();
         guidedSession = null;
         await EndGuidedStreamAsync();
+        Recording.StopIfRecording();
         if (guidedTrial is not null && IsConnected) await RestoreGuidedTrialAsync();
         await StopMcpServerAsync();
         if (IsConnected && workflow is not null) { try { await workflow.RequestAsync(ProtocolConstants.FrameType.ExitConfig, []); } catch { } }

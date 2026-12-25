@@ -18,8 +18,29 @@ public sealed partial class MainViewModel
     public ObservableCollection<GuidedBoardSelection> GuidedBoardChoices { get; } = new(Enumerable.Range(0, 4).Select(i => new GuidedBoardSelection(i)));
     public bool IsGuidedLocked => IsGuidedRunning || guidedTrial is not null;
     public bool CanEditGuidedSelection => !IsBusy && !IsGuidedLocked;
+    public bool HasSelectedGuidedBoards => GuidedBoardChoices.Any(b => b.Selected);
+    public bool IsGuidedVerifying => IsGuidedRunning && guidedVerifying;
+    public bool CanEditGuidedResult => !IsBusy && !IsGuidedRunning && HasGuidedResult;
     private bool CanStartGuided => IsConnected && !IsBusy && !IsGuidedRunning && !IsStreaming && !IsGameMode &&
         !IsMappingRunning && !IsCalibrating && !IsDirty && !HasConflict && !Editor.HasMappingConflict;
+    public string GuidedStartBlocker
+    {
+        get
+        {
+            if (!ShowGuidedIntro) return string.Empty;
+            if (!IsConnected) return Localizer.Instance["Guided.BlockDisconnected"];
+            if (HasConflict) return Localizer.Instance["Guided.BlockConflict"];
+            if (Editor.HasMappingConflict) return Localizer.Instance["Guided.BlockMappingConflict"];
+            if (IsDirty) return Localizer.Instance["Guided.BlockDirty"];
+            if (IsStreaming) return Localizer.Instance["Guided.BlockStreaming"];
+            if (IsGameMode) return Localizer.Instance["Guided.BlockGameMode"];
+            if (IsCalibrating) return Localizer.Instance["Guided.BlockCalibrating"];
+            if (IsMappingRunning) return Localizer.Instance["Guided.BlockMappingRunning"];
+            if (!HasSelectedGuidedBoards) return Localizer.Instance["Guided.BlockNoBoards"];
+            return string.Empty;
+        }
+    }
+    public bool HasGuidedStartBlocker => !string.IsNullOrEmpty(GuidedStartBlocker);
     public string GuidedVerificationLabel => guidedVerification is not null
         ? Localizer.Instance[guidedVerification.Passed ? "Guided.VerifyPassed" : "Guided.VerifyFailed"]
         : Localizer.Instance[guidedTrial is not null ? "Guided.TrialActive" : "Guided.NotVerified"];
@@ -35,6 +56,7 @@ public sealed partial class MainViewModel
         guidedVerification = null;
         guidedResult = verification ? guidedResult : null;
         if (!verification) { GuidedBoards.Clear(); GuidedKeys.Clear(); }
+        else { foreach (var preview in GuidedKeys) preview.VerificationReason = null; }
         GuidedProgress = GuidedKeyProgress = GuidedLiveDepth = 0;
         SignalChart.Clear();
         SignalChart.Follow(targets.FirstOrDefault()?.KeyIndex);

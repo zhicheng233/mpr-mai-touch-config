@@ -32,43 +32,43 @@ public sealed class GuiSession(MainViewModel viewModel) : IMcpSession
         }
         // 走 GUI 的完整连接流程：版本校验、能力位检查、ENTER_CFG、GET_CFG、本地 JSON 冲突检测都照做。
         vm.SelectPort(port);
-        await vm.McpConnectAsync().WaitAsync(cancellationToken);
+        await vm.McpConnectAsync(cancellationToken);
         if (!vm.IsConnected) throw new InvalidOperationException(vm.StatusMessage);
         return $"connected to {port}, mode=config, boards=4, electrodes=34";
-    });
+    }, cancellationToken);
 
     public Task<string> DisconnectAsync(CancellationToken cancellationToken) => OnUiAsync(async () =>
     {
         if (!vm.IsConnected) return "already disconnected";
-        await vm.McpDisconnectAsync().WaitAsync(cancellationToken);
+        await vm.McpDisconnectAsync(cancellationToken);
         return "disconnected";
-    });
+    }, cancellationToken);
 
     public Task<string> ApplyAsync(CancellationToken cancellationToken) => OnUiAsync(async () =>
     {
-        var applied = await vm.McpApplyAsync(cancellationToken).WaitAsync(cancellationToken);
+        var applied = await vm.McpApplyAsync(cancellationToken);
         return $"applied & verified: {System.Text.Json.JsonSerializer.Serialize(McpToolHost.ConfigJson(applied))}";
-    });
+    }, cancellationToken);
 
     public Task<string> SaveAsync(CancellationToken cancellationToken) => OnUiAsync(async () =>
     {
-        var outcome = await vm.McpSaveAsync(cancellationToken).WaitAsync(cancellationToken);
+        var outcome = await vm.McpSaveAsync(cancellationToken);
         return outcome.MirrorError is null
             ? "saved to EEPROM"
             : $"saved to EEPROM, but the local JSON mirror could not be written: {outcome.MirrorError.Message}";
-    });
+    }, cancellationToken);
 
     public Task<string> CalibrateAsync(CancellationToken cancellationToken) => OnUiAsync(async () =>
     {
         var client = vm.EventClient ?? throw new InvalidOperationException("not connected; call connect first");
-        var (status, reason) = await vm.McpCalibrateAsync(client, cancellationToken).WaitAsync(cancellationToken);
+        var (status, reason) = await vm.McpCalibrateAsync(client, cancellationToken);
         return status == CalibrationStatus.Success
             ? $"calibration succeeded (reason={reason})"
             : $"calibration failed (reason={reason})";
-    });
+    }, cancellationToken);
 
     public Task<string> ReadTelemetryAsync(TelemetryRequest request, CancellationToken cancellationToken) =>
-        OnUiAsync(() => vm.McpReadTelemetryAsync(request, cancellationToken));
+        OnUiAsync(() => vm.McpReadTelemetryAsync(request, cancellationToken), cancellationToken);
 
     public void StageBoard(int boardIndex, BoardEdit edit) => OnUi(() => vm.McpStageBoard(boardIndex, edit));
 
@@ -92,14 +92,39 @@ public sealed class GuiSession(MainViewModel viewModel) : IMcpSession
     /// 不能直接 <c>await Dispatcher.UIThread.InvokeAsync(async () =&gt; ...)</c>：
     /// 那个 lambda 是 async void，InvokeAsync 在第一个 await 处就返回了，await 会提前结束。
     /// </summary>
-    private static async Task<T> OnUiAsync<T>(Func<Task<T>> action)
+    private static async Task<T> OnUiAsync<T>(Func<Task<T>> action, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (Dispatcher.UIThread.CheckAccess()) return await action();
         var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await Dispatcher.UIThread.InvokeAsync(async () =>
+        using var reg = cancellationToken.Register(
+            static state =>
+            {
+                var (tcs, ct) = ((TaskCompletionSource<T>, CancellationToken))state!;
+                tcs.TrySetCanceled(ct);
+            },
+            (completion, cancellationToken));
+        var dispatch = Dispatcher.UIThread.InvokeAsync(async () =>
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                completion.TrySetCanceled(cancellationToken);
+                return;
+            }
             try { completion.TrySetResult(await action()); }
+            catch (OperationCanceledException ex)
+            {
+                completion.TrySetCanceled(ex.CancellationToken.CanBeCanceled ? ex.CancellationToken : cancellationToken);
+            }
             catch (Exception ex) { completion.TrySetException(ex); }
         });
+        _ = dispatch.ContinueWith(
+            t =>
+            {
+                if (t.IsCanceled) completion.TrySetCanceled();
+                else if (t.IsFaulted) completion.TrySetException(t.Exception!.InnerException ?? t.Exception);
+            },
+            TaskScheduler.Default);
         return await completion.Task;
     }
 }

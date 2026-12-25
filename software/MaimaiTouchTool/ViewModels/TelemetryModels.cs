@@ -62,6 +62,12 @@ public sealed class TelemetryChannelModel : NotifyModel
         IsTouched = touched;
         ChipStatus = status;
     }
+
+    internal void RaiseLocalized()
+    {
+        OnPropertyChanged(nameof(TouchState));
+        OnPropertyChanged(nameof(ChipState));
+    }
 }
 
 public sealed class TelemetryChipModel : NotifyModel
@@ -69,7 +75,13 @@ public sealed class TelemetryChipModel : NotifyModel
     private byte status;
     private ushort i2cErrors;
 
-    public TelemetryChipModel(int index) { Index = index; Localizer.Instance.LanguageChanged += (_, _) => { OnPropertyChanged(nameof(Label)); OnPropertyChanged(nameof(StatusLabel)); }; }
+    public TelemetryChipModel(int index) { Index = index; }
+    internal void RaiseLocalized()
+    {
+        OnPropertyChanged(nameof(Label));
+        OnPropertyChanged(nameof(StatusLabel));
+        foreach (var channel in Channels) channel.RaiseLocalized();
+    }
     public int Index { get; }
     public ObservableCollection<TelemetryChannelModel> Channels { get; } = [];
     public string Label => string.Format(Localizer.Instance["Tele.Board"], Index + 1);
@@ -122,13 +134,15 @@ public sealed class TelemetrySessionModel : NotifyModel
             Channels.Add(channel);
             Chips[index / 12].Channels.Add(channel);
         }
-        Localizer.Instance.LanguageChanged += (_, _) =>
-        {
-            OnPropertyChanged(nameof(HealthLabel));
-            OnPropertyChanged(nameof(ActualRateLabel));
-            OnPropertyChanged(nameof(SequenceLabel));
-            OnPropertyChanged(nameof(AcceptedRateLabel));
-        };
+    }
+
+    internal void RaiseLocalized()
+    {
+        OnPropertyChanged(nameof(HealthLabel));
+        OnPropertyChanged(nameof(ActualRateLabel));
+        OnPropertyChanged(nameof(SequenceLabel));
+        OnPropertyChanged(nameof(AcceptedRateLabel));
+        foreach (var chip in Chips) chip.RaiseLocalized();
     }
 
     public ObservableCollection<TelemetryChannelModel> Channels { get; } = [];

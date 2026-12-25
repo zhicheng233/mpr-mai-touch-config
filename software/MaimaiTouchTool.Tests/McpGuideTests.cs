@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using MaimaiTouchTool.Localization;
 using MaimaiTouchTool.Mcp;
 using MaimaiTouchTool.ViewModels;
@@ -231,5 +232,40 @@ public sealed class McpGuideTests
         Assert.Equal("http://127.0.0.1:9100/mcp", guide.Endpoint);
         Assert.Contains("9100", guide.ConfigSnippet);
         Assert.Contains("9100", guide.TestCommand);
+    }
+
+    [Fact]
+    public void LocalizerSourceContainsNoDuplicateKeysInEitherTable()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? localizerPath = null;
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, "software", "MaimaiTouchTool", "Localization", "Localizer.cs");
+            if (File.Exists(candidate)) { localizerPath = candidate; break; }
+            candidate = Path.Combine(dir.FullName, "MaimaiTouchTool", "Localization", "Localizer.cs");
+            if (File.Exists(candidate)) { localizerPath = candidate; break; }
+            dir = dir.Parent;
+        }
+        Assert.NotNull(localizerPath);
+        var source = File.ReadAllText(localizerPath!);
+        var enStart = source.IndexOf("Dictionary<string, string> En", StringComparison.Ordinal);
+        var zhStart = source.IndexOf("Dictionary<string, string> Zh", StringComparison.Ordinal);
+        Assert.True(enStart > 0 && zhStart > enStart);
+
+        static List<string> FindDuplicates(string block)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var dupes = new List<string>();
+            foreach (Match match in Regex.Matches(block, @"^\s*\[""([^""]+)""\]\s*=", RegexOptions.Multiline))
+            {
+                var key = match.Groups[1].Value;
+                if (!seen.Add(key)) dupes.Add(key);
+            }
+            return dupes;
+        }
+
+        Assert.Empty(FindDuplicates(source[enStart..zhStart]));
+        Assert.Empty(FindDuplicates(source[zhStart..]));
     }
 }
