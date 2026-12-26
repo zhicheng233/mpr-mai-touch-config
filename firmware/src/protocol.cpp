@@ -14,25 +14,6 @@ void writeLe16(uint8_t* output, uint16_t value) {
   output[1] = static_cast<uint8_t>(value >> 8);
 }
 
-void copySyncSuffix(uint8_t* buffer, uint16_t* length, uint16_t* expected,
-                    bool* active) {
-  for (uint16_t start = 1; start < *length; ++start) {
-    if (buffer[start] == protocol::Sync0) {
-      if (start + 1 == *length || buffer[start + 1] == protocol::Sync1) {
-        const uint16_t remaining = static_cast<uint16_t>(*length - start);
-        for (uint16_t i = 0; i < remaining; ++i) buffer[i] = buffer[start + i];
-        *length = remaining;
-        *expected = 0;
-        *active = true;
-        return;
-      }
-    }
-  }
-  *length = 0;
-  *expected = 0;
-  *active = false;
-}
-
 }  // namespace
 
 namespace protocol {
@@ -82,32 +63,138 @@ bool validPayloadLength(uint8_t type, uint16_t length) {
   }
 }
 
-void FrameParser::reset() {
+void FrameParser::resetCandidate() {
   length_ = 0;
   expectedLength_ = 0;
   active_ = false;
 }
 
-FrameResult FrameParser::feed(uint8_t byte, uint32_t nowMs, Frame* output) {
-  if (active_ && static_cast<uint32_t>(nowMs - lastByteMs_) >= FrameTimeoutMs) reset();
+void FrameParser::reset() {
+  resetCandidate();
+  replayHead_ = 0;
+  replayEnd_ = 0;
+  clearRejected();
+}
+
+void FrameParser::pushRejected(uint8_t byte) {
+  if (rejectedCount_ == RejectedCapacity) {
+    rejectedHead_ = static_cast<uint16_t>((rejectedHead_ + 1) % RejectedCapacity);
+    --rejectedCount_;
+  }
+  const uint16_t index = static_cast<uint16_t>((rejectedHead_ + rejectedCount_) % RejectedCapacity);
+  rejected_[index] = byte;
+  ++rejectedCount_;
+}
+
+bool FrameParser::popRejected(uint8_t* byte) {
+  if (rejectedCount_ == 0 || byte == nullptr) return false;
+  *byte = rejected_[rejectedHead_];
+  rejectedHead_ = static_cast<uint16_t>((rejectedHead_ + 1) % RejectedCapacity);
+  --rejectedCount_;
+  return true;
+}
+
+void FrameParser::clearRejected() {
+  rejectedHead_ = 0;
+  rejectedCount_ = 0;
+}
+
+void FrameParser::expire(uint32_t nowMs) {
+  if (active_ && static_cast<uint32_t>(nowMs - lastByteMs_) >= FrameTimeoutMs) {
+    for (uint16_t i = 0; i < length_; ++i) pushRejected(buffer_[i]);
+    resetCandidate();
+  }
+}
+
+bool FrameParser::willEmitResult(uint8_t nextByte) const {
+  if (!active_) return false;
+  if (length_ == 1) return false;
+  if (length_ >= MaxFrameLength) return true;
+  if (length_ == 7) {
+    if (!isSupportedVersion(buffer_[2])) return true;
+    const uint16_t payloadLength =
+        static_cast<uint16_t>(buffer_[6]) | (static_cast<uint16_t>(nextByte) << 8);
+    return payloadLength > MaxPayload;
+  }
+  return expectedLength_ != 0 && static_cast<uint16_t>(length_ + 1) == expectedLength_;
+}
+
+void FrameParser::drainReplayNonEmitting(uint32_t nowMs) {
+  while (replayHead_ < replayEnd_ && !willEmitResult(replay_[replayHead_])) {
+    const uint8_t nextByte = replay_[replayHead_++];
+    Frame ignored = {};
+    stepOne(nextByte, nowMs, &ignored);
+  }
+  if (replayHead_ == replayEnd_) {
+    replayHead_ = 0;
+    replayEnd_ = 0;
+  }
+}
+
+void FrameParser::resyncFromError(uint16_t failedLength, uint32_t nowMs) {
+  if (failedLength == 0) {
+    resetCandidate();
+    return;
+  }
+  // 首字节 Sync0 已确认不属于合法帧，输出到 rejected 队列；将后缀 [1..failedLength-1] 逐字节重放。
+  pushRejected(buffer_[0]);
+  const uint16_t suffixLength = static_cast<uint16_t>(failedLength - 1);
+  uint8_t suffix[MaxFrameLength] = {};
+  for (uint16_t i = 0; i < suffixLength; ++i) suffix[i] = buffer_[1 + i];
+  resetCandidate();
+
+  const uint16_t existingPending = static_cast<uint16_t>(replayEnd_ - replayHead_);
+  if (existingPending == 0) {
+    for (uint16_t i = 0; i < suffixLength; ++i) replay_[i] = suffix[i];
+    replayHead_ = 0;
+    replayEnd_ = suffixLength;
+  } else if (replayHead_ >= suffixLength) {
+    replayHead_ = static_cast<uint16_t>(replayHead_ - suffixLength);
+    for (uint16_t i = 0; i < suffixLength; ++i) replay_[replayHead_ + i] = suffix[i];
+  } else {
+    const uint16_t total = static_cast<uint16_t>(
+        (suffixLength + existingPending <= ReplayCapacity)
+            ? (suffixLength + existingPending)
+            : ReplayCapacity);
+    const uint16_t keepExisting =
+        total > suffixLength ? static_cast<uint16_t>(total - suffixLength) : 0;
+    for (uint16_t i = keepExisting; i > 0; --i) {
+      replay_[suffixLength + i - 1] = replay_[replayHead_ + i - 1];
+    }
+    for (uint16_t i = 0; i < suffixLength && i < ReplayCapacity; ++i) replay_[i] = suffix[i];
+    replayHead_ = 0;
+    replayEnd_ = total;
+  }
+
+  drainReplayNonEmitting(nowMs);
+}
+
+FrameResult FrameParser::stepOne(uint8_t byte, uint32_t nowMs, Frame* output) {
   lastByteMs_ = nowMs;
   if (!active_) {
-    if (byte != Sync0) return FrameResult::None;
+    if (byte != Sync0) {
+      pushRejected(byte);
+      return FrameResult::None;
+    }
     buffer_[0] = byte;
     length_ = 1;
     active_ = true;
     return FrameResult::None;
   }
   if (length_ == 1 && byte != Sync1) {
+    // 此前暂存的 Sync0 不是合法帧头。
+    pushRejected(buffer_[0]);
     if (byte == Sync0) {
       buffer_[0] = byte;
       return FrameResult::None;
     }
-    reset();
+    pushRejected(byte);
+    resetCandidate();
     return FrameResult::None;
   }
   if (length_ >= MaxFrameLength) {
-    reset();
+    const uint16_t failedLength = length_;
+    resyncFromError(failedLength, nowMs);
     return FrameResult::BadLength;
   }
   buffer_[length_++] = byte;
@@ -120,14 +207,14 @@ FrameResult FrameParser::feed(uint8_t byte, uint32_t nowMs, Frame* output) {
       output->length = payloadLength;
     }
     if (!isSupportedVersion(buffer_[2])) {
-      const FrameResult result = FrameResult::BadVersion;
-      copySyncSuffix(buffer_, &length_, &expectedLength_, &active_);
-      return result;
+      const uint16_t failedLength = length_;
+      resyncFromError(failedLength, nowMs);
+      return FrameResult::BadVersion;
     }
     if (payloadLength > MaxPayload) {
-      const FrameResult result = FrameResult::BadLength;
-      copySyncSuffix(buffer_, &length_, &expectedLength_, &active_);
-      return result;
+      const uint16_t failedLength = length_;
+      resyncFromError(failedLength, nowMs);
+      return FrameResult::BadLength;
     }
     expectedLength_ = static_cast<uint16_t>(payloadLength + 10);
   }
@@ -140,13 +227,83 @@ FrameResult FrameParser::feed(uint8_t byte, uint32_t nowMs, Frame* output) {
       output->length = readLe16(buffer_ + 6);
     }
     if (result == FrameResult::Complete) {
-      reset();
+      resetCandidate();
     } else {
-      copySyncSuffix(buffer_, &length_, &expectedLength_, &active_);
+      const uint16_t failedLength = length_;
+      resyncFromError(failedLength, nowMs);
     }
     return result;
   }
   return FrameResult::None;
+}
+
+FrameResult FrameParser::pollPending(uint32_t nowMs, Frame* output) {
+  while (replayHead_ < replayEnd_) {
+    const uint8_t nextByte = replay_[replayHead_++];
+    if (replayHead_ == replayEnd_) {
+      replayHead_ = 0;
+      replayEnd_ = 0;
+    }
+    const FrameResult result = stepOne(nextByte, nowMs, output);
+    if (result != FrameResult::None) {
+      drainReplayNonEmitting(nowMs);
+      return result;
+    }
+  }
+  return FrameResult::None;
+}
+
+FrameResult FrameParser::feed(uint8_t byte, uint32_t nowMs, Frame* output) {
+  expire(nowMs);
+  if (hasPending()) {
+    if (replayEnd_ == ReplayCapacity && replayHead_ > 0) {
+      const uint16_t remaining = static_cast<uint16_t>(replayEnd_ - replayHead_);
+      for (uint16_t i = 0; i < remaining; ++i) replay_[i] = replay_[replayHead_ + i];
+      replayHead_ = 0;
+      replayEnd_ = remaining;
+    }
+    if (replayEnd_ < ReplayCapacity) {
+      replay_[replayEnd_++] = byte;
+    }
+    return pollPending(nowMs, output);
+  }
+  return stepOne(byte, nowMs, output);
+}
+
+void LegacyCommandParser::reset() {
+  length_ = 0;
+}
+
+bool LegacyCommandParser::feed(uint8_t byte, uint8_t command[LegacyCommandLength]) {
+  if (command == nullptr) return false;
+  if (length_ == 0) {
+    if (byte == '{') {
+      buffer_[0] = byte;
+      length_ = 1;
+    }
+    return false;
+  }
+
+  buffer_[length_++] = byte;
+  if (length_ < LegacyCommandLength) return false;
+
+  if (buffer_[0] == '{' && buffer_[LegacyCommandLength - 1] == '}') {
+    for (uint8_t i = 0; i < LegacyCommandLength; ++i) command[i] = buffer_[i];
+    length_ = 0;
+    return true;
+  }
+
+  // 第 6 字节不是 '}'：在 [1..5] 中滑动查找下一个起始 '{' 以恢复粘连指令。
+  for (uint8_t start = 1; start < LegacyCommandLength; ++start) {
+    if (buffer_[start] == '{') {
+      const uint8_t remaining = static_cast<uint8_t>(LegacyCommandLength - start);
+      for (uint8_t i = 0; i < remaining; ++i) buffer_[i] = buffer_[start + i];
+      length_ = remaining;
+      return false;
+    }
+  }
+  length_ = 0;
+  return false;
 }
 
 uint16_t crc16Ccitt(const uint8_t* data, uint16_t length) {
@@ -222,36 +379,6 @@ void encodeLegacyGameFrame(const bool* keys, uint8_t output[LegacyFrameLength]) 
     value >>= 5;
   }
   output[8] = ')';
-}
-
-bool decodeLegacyCommand(uint8_t byte, uint8_t command[LegacyCommandLength],
-                         bool* complete) {
-  static uint8_t buffer[LegacyCommandLength];
-  static uint8_t length = 0;
-  if (complete == nullptr || command == nullptr) return false;
-  *complete = false;
-  if (byte == '{') {
-    buffer[0] = byte;
-    length = 1;
-    return false;
-  }
-  if (length == 0) return false;
-  if (length < LegacyCommandLength) {
-    buffer[length++] = byte;
-  } else {
-    length = 0;
-    return false;
-  }
-  if (length == LegacyCommandLength) {
-    const bool valid = buffer[5] == '}' && buffer[0] == '{';
-    if (valid) {
-      for (uint8_t i = 0; i < LegacyCommandLength; ++i) command[i] = buffer[i];
-      *complete = true;
-    }
-    length = 0;
-    return valid;
-  }
-  return false;
 }
 
 }  // namespace protocol

@@ -1,4 +1,5 @@
 #include "compensation.h"
+#include "mpr121.h"
 #include <string.h>
 
 namespace {
@@ -17,7 +18,18 @@ void Compensation::observe(uint8_t key, uint32_t now, bool hw, uint16_t filtered
   }
   const int16_t drop = static_cast<int16_t>(baseline) - filtered;
   const uint8_t board = touchmap::UnpackBoard(value.keyMap[key]);
-  const uint16_t original = (config::touchDelta(value, board, value.electrodeOffsets[key]) + 3) / 4 * 4;
+  const uint16_t delta = config::touchDelta(value, board, value.electrodeOffsets[key]);
+  uint8_t hardwareDelta = 0;
+  uint8_t hardwareRelease = 0;
+  if (!mpr121_validation::toHardwareThresholds(
+          delta, mpr121_validation::SoftwareHysteresis, &hardwareDelta, &hardwareRelease)) {
+    s = State{};
+    return;
+  }
+  const uint16_t original =
+      static_cast<uint16_t>(hardwareDelta) * mpr121_validation::HardwareThresholdScale;
+  const uint16_t releaseFloor =
+      static_cast<uint16_t>(hardwareRelease) * mpr121_validation::HardwareThresholdScale;
   // Missing samples / baseline movement invalidate evidence, including learned compensation.
   if (s.initialized && (static_cast<uint32_t>(now - s.last) > 40 || distance(baseline, s.baseline) > 4)) s = State{};
   if (!s.initialized) {
@@ -46,7 +58,7 @@ void Compensation::observe(uint8_t key, uint32_t now, bool hw, uint16_t filtered
       }
     }
     // Restore original detection only after genuinely returning below the old release floor.
-    if (drop <= static_cast<int16_t>(original >= 4 ? original - 4 : 0)) {
+    if (drop <= static_cast<int16_t>(releaseFloor)) {
       if (!s.recovering) { s.recovering = true; s.recoveredSince = now; }
       if (static_cast<uint32_t>(now - s.recoveredSince) >= 600) s = State{};
     } else s.recovering = false;
@@ -61,7 +73,7 @@ void Compensation::observe(uint8_t key, uint32_t now, bool hw, uint16_t filtered
     if (!s.held) { s.held = true; s.heldSince = now; }
     if (s.phase == 0) {
       if (now - s.heldSince >= 800 && now - s.quietSince >= 200 &&
-          s.floor >= static_cast<int16_t>(original) && drop - s.floor >= 12 &&
+          s.floor >= static_cast<int16_t>(releaseFloor) && drop - s.floor >= 12 &&
           drop - s.previous >= 8 && dt <= 32) {
         s.phase = 1;
         s.pulseSince = now - dt;

@@ -30,6 +30,58 @@ namespace {
 enum class FirmwareMode : uint8_t { GAME = 0, CONFIG_IDLE = 1, STREAMING = 2, CALIBRATING = 3 };
 constexpr uint16_t RuntimeFrameLength = firmware_state::ExtendedDebugPayloadLength + 10;
 
+void initWatchdog() {
+#if defined(ARDUINO_ARCH_SAMD)
+  // 软件看门狗（非 NVM fuse，1200bps 复位进 bossac 时自动关闭，不影响刷机）：
+  // startup.c 会对 GCLK 做 SWRST，故显式将 GCLK2 挂到内部永远在线的 OSCULP32K（32.768 kHz）
+  // 并 2 分频为 16.384 kHz，配合 WDT_CONFIG_PER_16K（16384 周期）得到 ~1.0 s 超时周期。
+  PM->APBAMASK.reg |= PM_APBAMASK_GCLK | PM_APBAMASK_WDT;
+  while (GCLK->STATUS.bit.SYNCBUSY) {}
+  GCLK->GENDIV.reg = GCLK_GENDIV_ID(2) | GCLK_GENDIV_DIV(2);
+  while (GCLK->STATUS.bit.SYNCBUSY) {}
+  GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(2) | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_GENEN;
+  while (GCLK->STATUS.bit.SYNCBUSY) {}
+  GCLK->CLKCTRL.reg = static_cast<uint16_t>(
+      GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_GEN_GCLK2 | GCLK_CLKCTRL_CLKEN);
+  while (GCLK->STATUS.bit.SYNCBUSY) {}
+
+  if (!WDT->CTRL.bit.ALWAYSON) {
+    WDT->CTRL.reg = 0;
+    while (WDT->STATUS.bit.SYNCBUSY) {}
+    WDT->CONFIG.reg = WDT_CONFIG_PER_16K;
+    while (WDT->STATUS.bit.SYNCBUSY) {}
+    WDT->CTRL.reg = WDT_CTRL_ENABLE;
+    while (WDT->STATUS.bit.SYNCBUSY) {}
+  }
+#endif
+}
+
+inline void kickWatchdog() {
+#if defined(ARDUINO_ARCH_SAMD)
+  if (!WDT->STATUS.bit.SYNCBUSY) {
+    WDT->CLEAR.reg = WDT_CLEAR_CLEAR_KEY;
+  }
+#endif
+}
+
+bool usbHostDisconnected() {
+#if defined(ARDUINO_ARCH_SAMD)
+  // 替代 Seeed SAMD21 核心的 !Serial（CDC.cpp operator bool() 每次无条件 delay(10)！）：
+  // 零延迟检查 USB 枚举配置、硬件挂起/断线状态以及主机 DTR/RTS 线状态。
+  if (!USBDevice.configured()) return true;
+  const uint8_t fsmState = USB->DEVICE.FSMSTATUS.bit.FSMSTATE;
+  if (fsmState == USB_FSMSTATUS_FSMSTATE_SUSPEND_Val ||
+      fsmState == USB_FSMSTATUS_FSMSTATE_OFF_Val) {
+    return true;
+  }
+  return !(Serial.dtr() || Serial.rts());
+#elif defined(ARDUINO)
+  return !Serial;
+#else
+  return false;
+#endif
+}
+
 #if defined(ARDUINO_ARCH_SAMD)
 // 每个槽一块独立、256 字节对齐的 flash 区域，互不重叠，擦写互不影响。
 // 之前用 FlashAsEEPROM 的单一 1024 字节 EEPROM：两个槽挤在同一块区域里，
@@ -76,9 +128,11 @@ class ArduinoEeprom final : public eeprom_store::Backend {
   void commit(uint8_t slot) override {
 #if defined(ARDUINO_ARCH_SAMD)
     if (slot >= eeprom_store::SlotCount || !dirty[slot]) return;
+    kickWatchdog();
     // 只写这一槽：写新槽时旧槽所在区域分毫不动。
     storage(slot).write(buffers[slot]);
     dirty[slot] = false;
+    kickWatchdog();
 #else
     (void)slot;
     // AVR 真 EEPROM 立即写，无需 commit
@@ -107,7 +161,6 @@ config::Config staged = applied;
 config::Config persistedConfig = applied;
 Mpr121Hardware mpr;
 Calibration calibration;
-bool bootCalibration = false;
 ArduinoEeprom eeprom;
 uint32_t generation = 0;
 bool persisted = false;
@@ -126,6 +179,7 @@ uint16_t cachedPayloadCrc = 0;
 bool responseCacheValid = false;
 bool cacheResponse = false;
 uint32_t lastConfigActivity = 0;
+uint32_t lastWatchdogKickMs = 0;
 uint32_t nextStreamFrame = 0;
 uint16_t streamRate = 0;
 // 录制掩码模式（协议 1.3）：0x91 可变长帧。旧工具发 2B STREAM_START 时全部置默认值，行为与 0x90 完全一致。
@@ -133,7 +187,7 @@ bool streamMasked = false;            // true = 发 0x91（按掩码裁剪），
 uint8_t streamFieldMask = 0;          // firmware_state::FieldMask* 位组合
 uint64_t streamChannelMask = 0;       // 48 位，board 优先：bit(12*board+channel)；0 = 全开
 uint32_t currentTime = 0;
-uint8_t legacyCommand[protocol::LegacyCommandLength] = {};
+protocol::LegacyCommandParser legacyParser;
 protocol::FrameParser framedParser;
 protocol::Frame receivedFrame = {};
 
@@ -225,6 +279,8 @@ void clearSession() {
   staged = applied;
   touchState.reset();
   compensation.reset();
+  legacyParser.reset();
+  framedParser.clearRejected();
 }
 
 bool prepareRequest(const protocol::Frame& frame) {
@@ -255,8 +311,10 @@ void handleLegacy(const uint8_t command[protocol::LegacyCommandLength]) {
       command[3] == protocol::LegacyStart) compensation.reset();
   switch (command[3]) {
     case protocol::LegacyReset:
+      kickWatchdog();
       mpr.resetAll();
       conditioning = !mpr.startAll(applied);
+      kickWatchdog();
       break;
     case protocol::LegacyHalt:
       mpr.haltAll();
@@ -295,15 +353,16 @@ void handleFrame(const protocol::Frame& frame) {
   }
   if (frame.type == protocol::TypeEnterConfig && mode == FirmwareMode::GAME &&
       frame.length == 0) {
-    if (bootCalibration) {
-      bootCalibration = false;
-      calibration.cancel();
-    }
     mode = FirmwareMode::CONFIG_IDLE;
     staged = applied;
-    // 进入配置模式时清除 conditioning，否则手动校准会被 Hardware 拒绝
-    // （setup() 里 conditioning=true，连接时 ENTER_CFG 取消 boot 校准后它一直卡 true）。
-    conditioning = !mpr.allOnline();
+    legacyParser.reset();
+    framedParser.clearRejected();
+    // 若此前被 {xxLx} HALT 停机或掉线，尝试重启硬件；降级模式下只要 >=1 块板就绪即解除 conditioning。
+    if (conditioning) {
+      conditioning = !mpr.startAll(applied);
+    } else {
+      conditioning = !mpr.anyInitialized();
+    }
     lastConfigActivity = currentTime;
     sendAck(frame.type, frame.sequence);
     return;
@@ -404,7 +463,7 @@ void handleFrame(const protocol::Frame& frame) {
         sendError(frame.type, frame.sequence, protocol::StatusInvalidValue);
         return;
       }
-      if (!mpr.allOnline() || conditioning) {
+      if (!mpr.allOnline() || !mpr.allInitialized() || conditioning) {
         sendError(frame.type, frame.sequence, protocol::StatusHardware);
         return;
       }
@@ -448,11 +507,13 @@ void handleFrame(const protocol::Frame& frame) {
         streamFieldMask = 0x1F;  // 全字段（含扩展）
         streamChannelMask = 0;   // 全通道
       }
-      if (accepted == 0 || accepted > mpr121_validation::MaxStreamRateHz ||
-          !mpr.startAll(applied)) {
+      if (accepted == 0 || accepted > mpr121_validation::MaxStreamRateHz) {
         sendError(frame.type, frame.sequence, protocol::StatusHardware);
         return;
       }
+      // 即使部分（甚至全部）板卡离线也允许开启调试流，以便上位机从 DEBUG_FRAME 的 chip_status 直接定位离线板卡。
+      const bool started = mpr.startAll(applied);
+      conditioning = !started;
       streamRate = accepted;
       compensation.reset();
       nextStreamFrame = currentTime;
@@ -468,7 +529,7 @@ void handleFrame(const protocol::Frame& frame) {
       return;
     default:
       sendError(frame.type, frame.sequence, protocol::StatusUnknownType);
-        return;
+      return;
   }
 }
 
@@ -590,8 +651,6 @@ void sendDebugFrame(uint32_t nowMs) {
   uint8_t thresholds[touchmap::KeyCount] = {};
   for (uint8_t key = 0; key < touchmap::KeyCount; ++key) {
     const uint16_t packed = applied.keyMap[key];
-    // 与上面 keys 循环同一套掩码判定：被排除通道的诊断字段按 §5.6 一律传 0，
-    // 否则 0x91 帧会把被掩码通道的活动状态/阈值泄露出去。
     if (!channelEnabled(static_cast<uint8_t>(packed >> 4), static_cast<uint8_t>(packed & 0x0F)))
       continue;
     if (touchState.keys()[key]) hwBits |= 1ULL << key;
@@ -607,31 +666,71 @@ void sendDebugFrame(uint32_t nowMs) {
             firmware_state::maskedDebugPayloadSize(streamFieldMask));
 }
 
+void drainRejectedToLegacy() {
+  if (mode != FirmwareMode::GAME) {
+    framedParser.clearRejected();
+    return;
+  }
+  uint8_t rejectedByte = 0;
+  while (framedParser.popRejected(&rejectedByte)) {
+    uint8_t legacyCommand[protocol::LegacyCommandLength] = {};
+    if (legacyParser.feed(rejectedByte, legacyCommand)) {
+      handleLegacy(legacyCommand);
+    }
+  }
+}
+
+void dispatchParsedResult(protocol::FrameResult frameResult) {
+  drainRejectedToLegacy();
+  if (frameResult == protocol::FrameResult::Complete) {
+    handleFrame(receivedFrame);
+  } else if (frameResult != protocol::FrameResult::None) {
+    if (mode != FirmwareMode::GAME) {
+      sendError(receivedFrame.type, receivedFrame.sequence, protocol::StatusBadFrame);
+    }
+  }
+}
+
 }  // namespace
 
 #ifdef ARDUINO
 void setup() {
+  initWatchdog();
   Serial.begin(115200);
+  kickWatchdog();
   eeprom_store::load(eeprom, &applied, &generation, &persisted, &activeSlot);
   staged = applied;
   persistedConfig = applied;
-  const bool hardwareReady = mpr.begin() && mpr.startAll(applied);
-  bootCalibration = hardwareReady;
-  if (bootCalibration) calibration.start(0, 0, millis(), 0);
-  conditioning = true;
+  kickWatchdog();
+  // 直接应用 Flash 持久化配置：MPR121 硬件 ECR=0x8C(CL=10) + AUTOCONFIG 已负责上电首值基线装载，
+  // 移除旧 bootCalibration，避免每轮上电篡改 RAM baseThreshold、污染 ackFlags 及造成 1 秒触控黑窗。
+  mpr.begin();
+  kickWatchdog();
+  const bool hardwareReady = mpr.startAll(applied);
+  conditioning = !hardwareReady;
   touchState.reset();
+  compensation.reset();
+  framedParser.reset();
+  legacyParser.reset();
   mode = FirmwareMode::GAME;
+  lastWatchdogKickMs = millis();
+  kickWatchdog();
 }
 
 void loop() {
-  currentTime = millis();
-  if (mode != FirmwareMode::GAME && !Serial) {
+  if (mode != FirmwareMode::GAME && usbHostDisconnected()) {
     const bool hardwareReady = mpr.startAll(applied);
     mode = FirmwareMode::GAME;
     clearSession();
     conditioning = !hardwareReady;
   }
-  if (bootCalibration || mode == FirmwareMode::CALIBRATING) {
+  currentTime = millis();
+  if (static_cast<uint32_t>(currentTime - lastWatchdogKickMs) >= 25UL) {
+    kickWatchdog();
+    lastWatchdogKickMs = currentTime;
+  }
+
+  if (mode == FirmwareMode::CALIBRATING) {
     if (calibration.due(currentTime)) {
       uint16_t filtered[touchmap::ChannelCount] = {};
       uint16_t baseline[touchmap::ChannelCount] = {};
@@ -639,38 +738,37 @@ void loop() {
       mpr.snapshot(filtered, baseline, status);
       calibration.observe(currentTime, applied, filtered, baseline, status, mpr.allOnline());
     }
+  } else if (!conditioning) {
+    mpr.pollHealth(currentTime);
+  } else if (!mpr.isHalted()) {
+    // 若上电瞬间全部板卡尚未就绪（而非收到游戏 {xxLx} HALT），后台退避重探测直至恢复。
+    mpr.pollHealth(currentTime);
+    if (mpr.anyInitialized()) conditioning = false;
   }
+
+  if (mode == FirmwareMode::GAME && framedParser.active()) {
+    framedParser.expire(currentTime);
+    drainRejectedToLegacy();
+  }
+
   while (Serial.available() > 0) {
     const uint8_t value = static_cast<uint8_t>(Serial.read());
-    const protocol::FrameResult frameResult =
-        framedParser.feed(value, currentTime, &receivedFrame);
-    if (frameResult == protocol::FrameResult::Complete) {
-      handleFrame(receivedFrame);
-      continue;
-    }
-    if (frameResult != protocol::FrameResult::None) {
-      if (mode != FirmwareMode::GAME) {
-        const uint8_t type = receivedFrame.type;
-        sendError(type, receivedFrame.sequence, protocol::StatusBadFrame);
-      }
-      continue;
-    }
-    if (mode == FirmwareMode::GAME && !framedParser.active()) {
-      bool complete = false;
-      if (protocol::decodeLegacyCommand(value, legacyCommand, &complete) && complete) {
-        handleLegacy(legacyCommand);
-      }
+    dispatchParsedResult(framedParser.feed(value, currentTime, &receivedFrame));
+    while (framedParser.hasPending()) {
+      dispatchParsedResult(framedParser.pollPending(currentTime, &receivedFrame));
     }
   }
-  if (!bootCalibration && (mode == FirmwareMode::GAME || mode == FirmwareMode::STREAMING)) sampleCompensation();
-  if (mode == FirmwareMode::GAME && !bootCalibration) loopGame();
-  if (mode == FirmwareMode::STREAMING && currentTime >= nextStreamFrame) {
+
+  if (mode == FirmwareMode::GAME || mode == FirmwareMode::STREAMING) sampleCompensation();
+  if (mode == FirmwareMode::GAME) loopGame();
+  if (mode == FirmwareMode::STREAMING &&
+      static_cast<int32_t>(currentTime - nextStreamFrame) >= 0) {
     sendDebugFrame(currentTime);
     const uint32_t period = streamRate == 0 ? 10 : 1000UL / streamRate;
     nextStreamFrame = currentTime + (period == 0 ? 1 : period);
   }
-  if ((bootCalibration || mode == FirmwareMode::CALIBRATING) &&
-      calibration.complete(currentTime)) {
+
+  if (mode == FirmwareMode::CALIBRATING && calibration.complete(currentTime)) {
     uint8_t result[196] = {};
     uint16_t baseline[touchmap::ChannelCount] = {};
     config::Config candidate = applied;
@@ -679,16 +777,14 @@ void loop() {
     const bool valid =
         calibration.finish(applied, &candidate, baseline, &failureReason, &diagnostics);
     const auto writeHardware = [](void* context, const config::Config& value) -> bool {
-      return static_cast<Mpr121Hardware*>(context)->startAll(value);
+      Mpr121Hardware* hw = static_cast<Mpr121Hardware*>(context);
+      return hw->allOnline() && hw->startAll(value) && hw->allInitialized();
     };
     if (!valid || !calibration_validation::apply(candidate, &applied, &staged,
                                                  writeHardware, &mpr)) {
       if (valid) failureReason = calibration_validation::FailureI2cError;
       if (!valid) conditioning = !mpr.startAll(applied);
-      else conditioning = !mpr.allOnline();
-      // 失败帧：status,reason,reserved:u16 之后跟一个可选诊断块。
-      // 结构：count:u8, 然后 count × { channel:u8, magnitude:u8 }。
-      // count=0 时长度为 4（与原协议一致）；工具端按长度容忍。
+      else conditioning = !mpr.anyInitialized();
       const uint8_t diagnosticCount = valid ? 0 : diagnostics.count;
       const uint16_t diagnosticLength =
           static_cast<uint16_t>(4 + 1 + diagnosticCount * 2);
@@ -701,9 +797,8 @@ void loop() {
         result[5 + i * 2] = diagnostics.channel[i];
         result[6 + i * 2] = diagnostics.magnitude[i];
       }
-      if (!bootCalibration)
-        sendFrame(protocol::TypeCalibrationDone, calibration.sequence(), result,
-                  diagnosticLength);
+      sendFrame(protocol::TypeCalibrationDone, calibration.sequence(), result,
+                diagnosticLength);
     } else {
       conditioning = false;
       for (uint8_t i = 0; i < touchmap::ChannelCount; ++i) {
@@ -714,19 +809,14 @@ void loop() {
         result[100 + i * 2] = static_cast<uint8_t>(threshold);
         result[101 + i * 2] = static_cast<uint8_t>(threshold >> 8);
       }
-      if (!bootCalibration) {
-        sendFrame(protocol::TypeCalibrationDone, calibration.sequence(), result, sizeof(result));
-      }
+      sendFrame(protocol::TypeCalibrationDone, calibration.sequence(), result, sizeof(result));
     }
     calibration.cancel();
     compensation.reset();
-    if (bootCalibration) {
-      bootCalibration = false;
-    } else {
-      mode = FirmwareMode::CONFIG_IDLE;
-      lastConfigActivity = currentTime;
-    }
+    mode = FirmwareMode::CONFIG_IDLE;
+    lastConfigActivity = currentTime;
   }
+
   if (mode == FirmwareMode::CONFIG_IDLE &&
       static_cast<uint32_t>(currentTime - lastConfigActivity) >= 30000UL) {
     const bool hardwareReady = mpr.startAll(applied);

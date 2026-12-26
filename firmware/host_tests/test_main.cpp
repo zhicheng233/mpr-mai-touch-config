@@ -823,13 +823,311 @@ int main() {
 
   uint8_t command[protocol::LegacyCommandLength] = {};
   bool complete = false;
+  protocol::LegacyCommandParser legacyParser;
   const uint8_t legacyInput[] = {'{', 'x', 'x', 'r', 'x', '}'};
-  for (uint8_t byte : legacyInput) protocol::decodeLegacyCommand(byte, command, &complete);
+  for (uint8_t byte : legacyInput) complete = legacyParser.feed(byte, command) || complete;
   assert(complete && command[0] == '{' && command[3] == 'r' && command[5] == '}');
   complete = false;
   const uint8_t malformedInput[] = {'{', 'x', 'x', 'r', 'x', 'q', '}'};
-  for (uint8_t byte : malformedInput) protocol::decodeLegacyCommand(byte, command, &complete);
+  for (uint8_t byte : malformedInput) complete = legacyParser.feed(byte, command) || complete;
   assert(!complete);
+
+  // [PROTO-P0-6] FrameParser remaining >= 8 自同步（修复 expectedLength_==0 黑洞与内嵌完整帧恢复）。
+  {
+    uint8_t validVersion[16] = {};
+    uint16_t validVersionLen = 0;
+    assert(protocol::encodeFrame(protocol::TypeVersion, 0x2211, nullptr, 0,
+                                 validVersion, sizeof(validVersion), &validVersionLen));
+    assert(validVersionLen == 10);
+
+    // Case 1: remaining == 8（截断的 2 字节帧头 AA 55 后紧跟合法 10B 帧，第 10 字节触发 BadVersion/BadCrc 时后缀恰有 8 字节）
+    protocol::FrameParser resyncParser;
+    protocol::Frame out = {};
+    // 构造一个 10B 坏 CRC 帧，其 bytes[2..9] 恰为 validVersion 的前 8 字节（即 remaining == 8！）
+    // 先用一个 12B 帧（payloadLen=2）：AA 55 12 30 01 00 02 00 [validVersion[0..3]] -> 12 字节 BadCrc，后缀只有 4B；
+    // 要得到 remaining == 8 与 remaining == 9，直接发截断的 10B 帧（前 2B 为 AA 55 12 01...）：
+    // 外层帧声明 payloadLen=8（总长 18B），在 offset 10..17 放入 validVersion[0..7]（remaining == 8）！
+    uint8_t outerWith8[18] = {protocol::Sync0, protocol::Sync1, protocol::Version,
+                              protocol::TypeStreamStart, 0x01, 0x00, 8, 0};
+    memcpy(outerWith8 + 10, validVersion, 8);  // bytes[10..17] = validVersion[0..7], BadCrc fires at byte 17 -> remaining == 8!
+    for (uint16_t i = 0; i < sizeof(outerWith8); ++i) {
+      const protocol::FrameResult r = resyncParser.feed(outerWith8[i], 100, &out);
+      if (i + 1 < sizeof(outerWith8)) assert(r == protocol::FrameResult::None);
+      else assert(r == protocol::FrameResult::BadCrc);
+    }
+    // 此时 validVersion[0..7] 已被重放并解析出 expectedLength_=10；继续喂入最后 2 字节 CRC 必须立即 Complete！
+    assert(resyncParser.feed(validVersion[8], 101, &out) == protocol::FrameResult::None);
+    assert(resyncParser.feed(validVersion[9], 101, &out) == protocol::FrameResult::Complete);
+    assert(out.type == protocol::TypeVersion && out.sequence == 0x2211);
+
+    // Case 2: remaining == 9（比如损坏的 99B SET_CFG 帧在末尾前 9 字节处嵌有 AA 55 ...）
+    uint8_t outerWith9[19] = {protocol::Sync0, protocol::Sync1, protocol::Version,
+                              protocol::TypeStreamStart, 0x02, 0x00, 9, 0};
+    memcpy(outerWith9 + 10, validVersion, 9);  // remaining == 9 (> 8!)
+    resyncParser.reset();
+    for (uint16_t i = 0; i < sizeof(outerWith9); ++i) {
+      const protocol::FrameResult r = resyncParser.feed(outerWith9[i], 200, &out);
+      if (i + 1 == sizeof(outerWith9)) assert(r == protocol::FrameResult::BadCrc);
+    }
+    assert(resyncParser.feed(validVersion[9], 201, &out) == protocol::FrameResult::Complete);
+    assert(out.type == protocol::TypeVersion && out.sequence == 0x2211);
+
+    // Case 3: remaining >= 10 —— 外层损坏帧内部已完整包含一帧 10B GET_CFG + 下一帧的前 8 字节！
+    uint8_t validGetCfg[16] = {};
+    uint16_t validGetCfgLen = 0;
+    assert(protocol::encodeFrame(protocol::TypeGetConfig, 0x55AA, nullptr, 0,
+                                 validGetCfg, sizeof(validGetCfg), &validGetCfgLen));
+    uint8_t outerWithComplete[28] = {protocol::Sync0, protocol::Sync1, protocol::Version,
+                                     protocol::TypeSetConfig, 0x03, 0x00, 18, 0};
+    memcpy(outerWithComplete + 8, validGetCfg, 10);
+    memcpy(outerWithComplete + 18, validVersion, 10);
+    resyncParser.reset();
+    for (uint16_t i = 0; i < sizeof(outerWithComplete); ++i) {
+      const protocol::FrameResult r = resyncParser.feed(outerWithComplete[i], 300, &out);
+      if (i + 1 == sizeof(outerWithComplete)) assert(r == protocol::FrameResult::BadCrc);
+    }
+    // 无需再从串口收到任何新字节，pollPending 即可依次吐出内嵌的两帧完整合法请求！
+    assert(resyncParser.hasPending());
+    assert(resyncParser.pollPending(300, &out) == protocol::FrameResult::Complete);
+    assert(out.type == protocol::TypeGetConfig && out.sequence == 0x55AA);
+    assert(resyncParser.hasPending());
+    assert(resyncParser.pollPending(300, &out) == protocol::FrameResult::Complete);
+    assert(out.type == protocol::TypeVersion && out.sequence == 0x2211);
+    assert(!resyncParser.hasPending());
+  }
+
+  // [PROTO-P0-6] LegacyCommandParser 与 GAME 模式双解析器协同（{LAk\xAA}、{LAk\x7B}、粘连恢复、帧隔离）。
+  {
+    protocol::LegacyCommandParser lp;
+    uint8_t cmd[protocol::LegacyCommandLength] = {};
+
+    // 1. 数据字节含 0x7B ('{')：如 Sinmai {LAk\x7B} 不得被误重置。
+    const uint8_t lak7B[] = {'{', 'L', 'A', 'k', 0x7B, '}'};
+    bool got7B = false;
+    for (uint8_t b : lak7B) {
+      if (lp.feed(b, cmd)) got7B = true;
+    }
+    assert(got7B && cmd[1] == 'L' && cmd[2] == 'A' && cmd[3] == 'k' && cmd[4] == 0x7B && cmd[5] == '}');
+
+    // 2. 第 6 字节非 '}' 时的滑动窗口恢复：前置残包 "{gh" 后紧跟 "{xxAx}"，以及双括号 "{{xxEx}"。
+    lp.reset();
+    const uint8_t glued[] = {'{', 'g', 'h', '{', 'x', 'x', 'A', 'x', '}'};
+    bool gotGlued = false;
+    for (uint8_t b : glued) {
+      if (lp.feed(b, cmd)) gotGlued = true;
+    }
+    assert(gotGlued && cmd[3] == 'A');
+
+    lp.reset();
+    const uint8_t doubleBrace[] = {'{', '{', 'x', 'x', 'E', 'x', '}'};
+    bool gotDouble = false;
+    for (uint8_t b : doubleBrace) {
+      if (lp.feed(b, cmd)) gotDouble = true;
+    }
+    assert(gotDouble && cmd[3] == 'E');
+
+    // 3. 模式切换 reset() 清除半包，防止跨会话污染。
+    lp.reset();
+    assert(!lp.feed('{', cmd) && !lp.feed('x', cmd) && !lp.feed('x', cmd) && lp.length() == 3);
+    lp.reset();
+    assert(lp.length() == 0);
+    assert(!lp.feed('A', cmd) && !lp.feed('x', cmd) && !lp.feed('}', cmd));
+
+    // 4. GAME 模式双解析器路径验证：{LAk\xAA}、{\xAA\x55k\x10}、\xAA\x55{xxAx} 及合法新协议帧隔离。
+    protocol::FrameParser fp;
+    lp.reset();
+    uint8_t legacyHits = 0;
+    uint8_t lastLegacy[protocol::LegacyCommandLength] = {};
+    uint8_t frameHits = 0;
+    auto feedGameStream = [&](const uint8_t* bytes, uint16_t count, uint32_t nowMs) {
+      auto drainRejected = [&]() {
+        uint8_t rb = 0;
+        while (fp.popRejected(&rb)) {
+          if (lp.feed(rb, lastLegacy)) ++legacyHits;
+        }
+      };
+      for (uint16_t i = 0; i < count; ++i) {
+        protocol::Frame f = {};
+        if (fp.feed(bytes[i], nowMs, &f) == protocol::FrameResult::Complete) ++frameHits;
+        drainRejected();
+        while (fp.hasPending()) {
+          if (fp.pollPending(nowMs, &f) == protocol::FrameResult::Complete) ++frameHits;
+          drainRejected();
+        }
+      }
+    };
+
+    const uint8_t lakAA[] = {'{', 'L', 'A', 'k', 0xAA, '}'};
+    feedGameStream(lakAA, sizeof(lakAA), 10);
+    assert(legacyHits == 1 && frameHits == 0);
+    assert(lastLegacy[3] == 'k' && lastLegacy[4] == 0xAA && lastLegacy[5] == '}');
+
+    const uint8_t syncInsideLegacy[] = {'{', 0xAA, 0x55, 'k', 0x10, '}'};
+    // 注：0xAA 0x55 'k' 0x10 '}' 共 5 字节（length_=5 < 8），若后续紧跟游戏串口帧或超时 expire(260) 会完整回放：
+    fp.expire(300);
+    {
+      uint8_t rb = 0;
+      while (fp.popRejected(&rb)) {
+        if (lp.feed(rb, lastLegacy)) ++legacyHits;
+      }
+    }
+    feedGameStream(syncInsideLegacy, sizeof(syncInsideLegacy), 310);
+    fp.expire(600);
+    {
+      uint8_t rb = 0;
+      while (fp.popRejected(&rb)) {
+        if (lp.feed(rb, lastLegacy)) ++legacyHits;
+      }
+    }
+    assert(legacyHits == 2 && lastLegacy[1] == 0xAA && lastLegacy[2] == 0x55 &&
+           lastLegacy[3] == 'k' && lastLegacy[4] == 0x10);
+
+    // 杂散 0xAA 0x55 紧贴在 {xxAx} 之前（共 8 字节，在第 8 字节 '}' 处立即触发 BadVersion 并完整回放 6B {xxAx}）
+    const uint8_t straySyncBeforeStat[] = {0xAA, 0x55, '{', 'x', 'x', 'A', 'x', '}'};
+    feedGameStream(straySyncBeforeStat, sizeof(straySyncBeforeStat), 700);
+    assert(legacyHits == 3 && lastLegacy[3] == 'A');
+
+    // 合法新协议帧 payload 内含 "{xxEx}" 字节串时，绝不能泄露进 LegacyCommandParser！
+    config::Config trickyCfg = config::defaults();
+    uint8_t trickyBlob[config::BlobLength] = {};
+    assert(config::serialize(trickyCfg, trickyBlob, sizeof(trickyBlob)));
+    uint8_t validSetFrame[protocol::MaxFrameLength] = {};
+    uint16_t validSetLen = 0;
+    // 用任意合法帧（或带 "{xxEx}" 偏移量的 SET_CFG）验证 0 字节泄漏：
+    trickyCfg.electrodeOffsets[0] = static_cast<int8_t>('{');
+    trickyCfg.electrodeOffsets[1] = static_cast<int8_t>('x');
+    trickyCfg.electrodeOffsets[2] = static_cast<int8_t>('x');
+    trickyCfg.electrodeOffsets[3] = static_cast<int8_t>('E');
+    trickyCfg.electrodeOffsets[4] = static_cast<int8_t>('x');
+    trickyCfg.electrodeOffsets[5] = static_cast<int8_t>('}');
+    assert(config::serialize(trickyCfg, trickyBlob, sizeof(trickyBlob)));
+    assert(protocol::encodeFrame(protocol::TypeSetConfig, 9, trickyBlob, sizeof(trickyBlob),
+                                 validSetFrame, sizeof(validSetFrame), &validSetLen));
+    feedGameStream(validSetFrame, validSetLen, 800);
+    assert(frameHits == 1 && legacyHits == 3);  // legacyHits 未增加！
+  }
+
+  // [FW-P0-2 & FW-P0-5a] MPR121 OVCF/ECR 自愈、1-3 帧去抖、多板降级、chip_status bit3、filtered>1023 拒绝与 ExRTH>=1 钳位。
+  {
+    // 1. ExRTH >= 1 钳位（当 ExTTH >= 2 时保证 1 <= ExRTH < ExTTH）
+    uint8_t hwT = 0, hwR = 0;
+    assert(mpr121_validation::toHardwareThresholds(4, 4, &hwT, &hwR) && hwT == 1 && hwR == 0);
+    assert(mpr121_validation::toHardwareThresholds(5, 4, &hwT, &hwR) && hwT == 2 && hwR == 1);
+    assert(mpr121_validation::toHardwareThresholds(5, 8, &hwT, &hwR) && hwT == 2 && hwR == 1);
+    assert(mpr121_validation::toHardwareThresholds(8, 1, &hwT, &hwR) && hwT == 2 && hwR == 1);
+    assert(mpr121_validation::toHardwareThresholds(20, 4, &hwT, &hwR) && hwT == 5 && hwR == 4);
+
+    // 2. 多板降级启动 + ECR 轮询自愈 + 热插拔重探测
+    Mpr121Hardware mpr;
+    mpr.setHostBoardPresent(3, false);  // Board 3 离线
+    assert(mpr.begin());                // >=1 块板就绪即返回 true
+    assert(mpr.anyInitialized() && !mpr.allOnline() && !mpr.allInitialized());
+    assert(mpr.boardOnline(0) && mpr.boardOnline(1) && mpr.boardOnline(2) && !mpr.boardOnline(3));
+    assert(mpr.hostRegister(0, 0x2D) == 0x0E);  // NCLR == 0x0E 硬件不变量
+    assert((mpr.hostRegister(0, 0x5D) >> 5) == mpr121_validation::ChargeDischargeTime);  // CDT == 1
+    assert(mpr.hostRegister(0, 0x5E) == 0x8C);
+
+    config::Config cfg = config::defaults();
+    cfg.boards[0].baseThreshold = 5;
+    cfg.electrodeOffsets[7] = 0;  // Board 0 ch 0 -> delta=5 -> ExTTH=2, ExRTH=1
+    assert(mpr.startAll(cfg));    // 3 块板在线时 startAll 返回 true（允许降级进入 GAME / STREAMING）
+    assert(mpr.hostRegister(0, 0x41) == 2 && mpr.hostRegister(0, 0x42) == 1);
+    assert((mpr.hostRegister(0, 0x5D) >> 5) == mpr121_validation::ChargeDischargeTime);
+
+    // 模拟 Board 1 遭受 ESD 掉电复位（ECR 变回 0x00），轮询 pollHealth 自动单板自愈
+    mpr.setHostRegister(1, 0x5E, 0x00);
+    mpr.pollHealth(1000);  // cursor 0 (Board 0)
+    mpr.pollHealth(1250);  // cursor 1 (Board 1) -> 检测 ecr != 0x8C 并自愈！
+    assert(mpr.hostRegister(1, 0x5E) == 0x8C && mpr.boardInitialized(1));
+
+    // Board 3 重新插回，pollHealth 退避重探测上线
+    mpr.setHostBoardPresent(3, true);
+    mpr.pollHealth(1500);  // cursor 2
+    mpr.pollHealth(1750);  // cursor 3 -> Board 3 自动恢复上线并写入 lastConfig_！
+    assert(mpr.allOnline() && mpr.allInitialized());
+    assert(mpr.hostRegister(3, 0x5E) == 0x8C);
+
+    // 3. OVCF (0x8000) 检测、清标志、单板重初始化与 0x0FFF 掩码
+    const uint16_t errorsBeforeOvcf = mpr.i2cErrors();
+    mpr.setHostRegister(2, 0x5E, 0x00);          // OVCF 锁死停机态
+    mpr.setHostTouchStatusRaw(2, 0x8005U);       // bit15=OVCF, ch0 & ch2 按下
+    assert(mpr.touched(2) == 0x0005U);           // 掩掉高 4 位，不把 OVCF 泄漏为伪通道
+    assert(mpr.i2cErrors() == errorsBeforeOvcf + 1);
+    assert(mpr.hostRegister(2, 0x5E) == 0x8C);   // 已自动重跑 configureHardware + applyBoardConfig
+
+    // 4. touched() 瞬时 I2C 失败去抖：1-3 次保持，>=4 次归零
+    mpr.setHostTouchStatusRaw(0, 0x0012U);
+    assert(mpr.touched(0) == 0x0012U);
+    mpr.injectHostI2cFailures(0, 3);
+    assert(mpr.touched(0) == 0x0012U);  // failure 1 -> hold
+    assert(mpr.touched(0) == 0x0012U);  // failure 2 -> hold
+    assert(mpr.touched(0) == 0x0012U);  // failure 3 -> hold
+    assert(mpr.touched(0) == 0x0012U);  // 恢复成功，重置连续计数
+    mpr.injectHostI2cFailures(0, 4);
+    assert(mpr.touched(0) == 0x0012U);  // failure 1
+    assert(mpr.touched(0) == 0x0012U);  // failure 2
+    assert(mpr.touched(0) == 0x0012U);  // failure 3
+    assert(mpr.touched(0) == 0x0000U);  // failure 4 -> 强制归零防断线卡键！
+
+    // 5. snapshot() / snapshotPartial() 当帧上报 chip_status bit3 (0x08) 且拒绝 filtered > 1023
+    for (uint8_t b = 0; b < touchmap::BoardCount; ++b) {
+      for (uint8_t ch = 0; ch < 12; ++ch) mpr.setHostSample(b, ch, 500, 720);
+    }
+    uint16_t snapF[touchmap::ChannelCount] = {};
+    uint16_t snapB[touchmap::ChannelCount] = {};
+    uint8_t snapS[touchmap::BoardCount] = {};
+    mpr.snapshot(snapF, snapB, snapS);  // 先清掉历史错误标志
+
+    // 注入 filtered > 1023（I2C 位翻转伪值 1500）在 Board 1 ch 3
+    mpr.setHostSample(1, 3, 1500, 720);
+    const uint16_t errBeforeCorrupt = mpr.i2cErrors();
+    mpr.snapshot(snapF, snapB, snapS);
+    assert(snapF[1 * 12 + 3] == 0);               // 越界值被拒绝归零
+    assert((snapS[1] & 0x08) == 0x08);            // 当帧即置位 bit3（不再被提前清零！）
+    assert(mpr.i2cErrors() == errBeforeCorrupt + 1);
+
+    // 修复为正常值后下一帧 bit3 清零；再对 snapshotPartial 测试 baseline 读失败当帧置 bit3
+    mpr.setHostSample(1, 3, 500, 720);
+    mpr.snapshot(snapF, snapB, snapS);
+    assert((snapS[1] & 0x08) == 0);
+
+    const bool allBoardsEnabled[touchmap::BoardCount] = {true, true, true, true};
+    mpr.setHostSample(2, 5, 2047, 720);
+    mpr.snapshotPartial(snapF, snapB, snapS, true, true, allBoardsEnabled);
+    assert(snapF[2 * 12 + 5] == 0 && (snapS[2] & 0x08) == 0x08);
+    mpr.setHostSample(2, 5, 500, 720);
+    mpr.snapshotPartial(snapF, snapB, snapS, true, true, allBoardsEnabled);
+    assert((snapS[2] & 0x08) == 0);
+  }
+
+  // [FW-P0-5a] compensation.cpp:60 释放平台死区修复（releaseFloor <= floor < original 时也能正常学习解卡）。
+  {
+    config::Config cfg = config::defaults();
+    const uint8_t key = 33;
+    const uint8_t board = touchmap::UnpackBoard(cfg.keyMap[key]);
+    cfg.boards[board].baseThreshold = 28;  // original = 28, hardwareRelease = 6 -> releaseFloor = 24
+    cfg.electrodeOffsets[key] = 0;
+    cfg.compensationMode = 2;
+    cfg.compensationKeys[4] = 2;
+    uint32_t now = 0;
+    Compensation detector;
+    auto feed = [&](int drop, int duration, bool hw = true) {
+      for (int i = 0; i < duration; i += 8) {
+        now += 8;
+        detector.observe(key, now, hw, static_cast<uint16_t>(720 - drop), 720, true, cfg);
+      }
+    };
+    // 按键卡在 drop=25（高于硬件释放阈值 24 所以 hw=true，但低于原触发阈值 28 —— 旧代码 floor>=original 永远不触发）
+    feed(25, 1200, true);
+    assert(detector.threshold(key) == 0);
+    feed(72, 16); feed(64, 8); feed(25, 440);
+    feed(72, 16); feed(64, 8); feed(25, 440);
+    assert(detector.threshold(key) == 10);  // learned candidate = 40 (/4 = 10) > original(28)
+    assert(!detector.output(key, true, cfg));  // 已成功解卡松开！
+    feed(24, 640, false);                      // 回到 releaseFloor(24) 及以下持续 600ms 恢复原阈值
+    assert(detector.threshold(key) == 0);
+  }
+
   puts("firmware host checks passed");
   return 0;
 }

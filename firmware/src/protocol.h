@@ -75,14 +75,54 @@ class FrameParser {
  public:
   void reset();
   FrameResult feed(uint8_t byte, uint32_t nowMs, Frame* output);
+  // 当一次错误帧内部已内嵌另一帧的完整尾字节时，hasPending() 为 true，调用 pollPending() 逐帧取出。
+  bool hasPending() const { return replayHead_ < replayEnd_; }
+  FrameResult pollPending(uint32_t nowMs, Frame* output);
+  // 超时淘汰暂存半包字节（将其送入 rejected 队列供 GAME 模式回放）。
+  void expire(uint32_t nowMs);
   bool active() const { return active_; }
+  // 按原始到达顺序弹出未构成合法协议帧的字节（GAME 模式下用于无损回放进 LegacyCommandParser）。
+  bool popRejected(uint8_t* byte);
+  void clearRejected();
 
  private:
+  static constexpr uint16_t ReplayCapacity = MaxFrameLength * 2;
+  static constexpr uint16_t RejectedCapacity = MaxFrameLength * 2;
+
+  void resetCandidate();
+  void pushRejected(uint8_t byte);
+  bool willEmitResult(uint8_t nextByte) const;
+  void resyncFromError(uint16_t failedLength, uint32_t nowMs);
+  void drainReplayNonEmitting(uint32_t nowMs);
+  FrameResult stepOne(uint8_t byte, uint32_t nowMs, Frame* output);
+
   uint8_t buffer_[MaxFrameLength] = {};
   uint16_t length_ = 0;
   uint16_t expectedLength_ = 0;
   uint32_t lastByteMs_ = 0;
   bool active_ = false;
+
+  uint8_t replay_[ReplayCapacity] = {};
+  uint16_t replayHead_ = 0;
+  uint16_t replayEnd_ = 0;
+
+  uint8_t rejected_[RejectedCapacity] = {};
+  uint16_t rejectedHead_ = 0;
+  uint16_t rejectedCount_ = 0;
+};
+
+// 可重置的游戏模式 6 字节指令解析器（{xxOx}）：
+// 仅在 length==0 时识别起始 '{'，使数据位含 0x7B（如 {LAk\x7B}）不会误重置；
+// 若第 6 字节不是 '}'，通过滑动窗口保留其内部最早的 '{' 后缀实现自同步。
+class LegacyCommandParser {
+ public:
+  void reset();
+  bool feed(uint8_t byte, uint8_t command[LegacyCommandLength]);
+  uint8_t length() const { return length_; }
+
+ private:
+  uint8_t buffer_[LegacyCommandLength] = {};
+  uint8_t length_ = 0;
 };
 
 uint16_t crc16Ccitt(const uint8_t* data, uint16_t length);
@@ -93,7 +133,5 @@ FrameResult decodeFrame(const uint8_t* input, uint16_t inputLength, Frame* outpu
 
 uint64_t packKeyBits(const bool* keys);
 void encodeLegacyGameFrame(const bool* keys, uint8_t output[LegacyFrameLength]);
-bool decodeLegacyCommand(uint8_t byte, uint8_t command[LegacyCommandLength],
-                         bool* complete);
 
 }  // namespace protocol

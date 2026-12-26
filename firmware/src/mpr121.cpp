@@ -1,23 +1,330 @@
 #include "mpr121.h"
 
 #ifdef ARDUINO
-#include <Adafruit_MPR121.h>
+#include <Arduino.h>
 #include <Wire.h>
+#if defined(ARDUINO_ARCH_SAMD)
+#include <wiring_private.h>
+#endif
 
 namespace {
-Adafruit_MPR121 devices[touchmap::BoardCount];
 
-bool writeRegister(uint8_t address, uint8_t reg, uint8_t value) {
+#if defined(ARDUINO_ARCH_SAMD)
+#ifndef WIRE_RISE_TIME_NANOSECONDS
+#define WIRE_RISE_TIME_NANOSECONDS 125UL
+#endif
+// 总线刻意保持 100 kHz（实测走线最长板卡的稳定上限，勿改 400 kHz）。
+constexpr uint32_t kI2cClockHz = 100000UL;
+// 单字节 ~500 µs 超时（100 kHz 下 9 bit 约 90 µs，留 >5x 裕量同时杜绝死锁）。
+constexpr uint32_t kI2cByteTimeoutUs = 500UL;
+constexpr uint32_t kI2cSyncTimeoutUs = 500UL;
+constexpr uint16_t kI2cFaultStatusMask =
+    SERCOM_I2CM_STATUS_BUSERR | SERCOM_I2CM_STATUS_ARBLOST |
+    SERCOM_I2CM_STATUS_LOWTOUT | SERCOM_I2CM_STATUS_MEXTTOUT |
+    SERCOM_I2CM_STATUS_SEXTTOUT;
+
+// 纯开漏引脚操作（仅在 INPUT_PULLUP 与 OUTPUT LOW 间切换，严禁推挽输出 HIGH）：
+// SAMD21 PORT 在 DIR=0 & PULLEN=1 时靠 OUT=1 选择上拉；切回输出低电平时必须先清 OUTCLR
+// 再置 DIRSET，释放时必须先清 DIRCLR 再置 OUTSET，保证全程无任何纳秒级推挽高毛刺。
+void openDrainRelease(uint32_t ulPin) {
+  const EPortType port = g_APinDescription[ulPin].ulPort;
+  const uint32_t pin = g_APinDescription[ulPin].ulPin;
+  const uint32_t mask = 1UL << pin;
+  PORT->Group[port].DIRCLR.reg = mask;
+  PORT->Group[port].PINCFG[pin].reg =
+      static_cast<uint8_t>(PORT_PINCFG_INEN | PORT_PINCFG_PULLEN);
+  PORT->Group[port].OUTSET.reg = mask;
+}
+
+void openDrainLow(uint32_t ulPin) {
+  const EPortType port = g_APinDescription[ulPin].ulPort;
+  const uint32_t pin = g_APinDescription[ulPin].ulPin;
+  const uint32_t mask = 1UL << pin;
+  PORT->Group[port].PINCFG[pin].reg = static_cast<uint8_t>(PORT_PINCFG_INEN);
+  PORT->Group[port].OUTCLR.reg = mask;
+  PORT->Group[port].DIRSET.reg = mask;
+}
+
+bool readPinHigh(uint32_t ulPin) {
+  const EPortType port = g_APinDescription[ulPin].ulPort;
+  const uint32_t pin = g_APinDescription[ulPin].ulPin;
+  return (PORT->Group[port].IN.reg & (1UL << pin)) != 0;
+}
+
+bool waitSync(uint32_t mask) {
+  const uint32_t startUs = micros();
+  while ((SERCOM2->I2CM.SYNCBUSY.reg & mask) != 0) {
+    if (static_cast<uint32_t>(micros() - startUs) >= kI2cSyncTimeoutUs) return false;
+  }
+  return true;
+}
+
+void initSercomSlowClock() {
+  // startup.c 会对 GCLK 做 SWRST，且 SERCOM::initClockNVIC() 未配置 SERCOMX_SLOW。
+  // 用空闲的 GCLK4 挂接内部永远在线的 OSCULP32K（32.768 kHz）驱动 SERCOMX_SLOW，
+  // 使 LOWTOUTEN / SEXTTOEN / MEXTTOEN 硬件超时计数器按 SMBus ~25-30 ms 规格工作。
+  PM->APBAMASK.reg |= PM_APBAMASK_GCLK;
+  while (GCLK->STATUS.bit.SYNCBUSY) {}
+  GCLK->GENDIV.reg = GCLK_GENDIV_ID(4) | GCLK_GENDIV_DIV(1);
+  while (GCLK->STATUS.bit.SYNCBUSY) {}
+  GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(4) | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_GENEN;
+  while (GCLK->STATUS.bit.SYNCBUSY) {}
+  GCLK->CLKCTRL.reg = static_cast<uint16_t>(
+      GCLK_CLKCTRL_ID_SERCOMX_SLOW | GCLK_CLKCTRL_GEN_GCLK4 | GCLK_CLKCTRL_CLKEN);
+  while (GCLK->STATUS.bit.SYNCBUSY) {}
+}
+
+void configureSercom2Master100k() {
+  SERCOM2->I2CM.CTRLA.bit.ENABLE = 0;
+  waitSync(SERCOM_I2CM_SYNCBUSY_ENABLE);
+
+  SERCOM2->I2CM.CTRLA.bit.SWRST = 1;
+  const uint32_t resetStart = micros();
+  while (SERCOM2->I2CM.CTRLA.bit.SWRST || SERCOM2->I2CM.SYNCBUSY.bit.SWRST) {
+    if (static_cast<uint32_t>(micros() - resetStart) >= kI2cSyncTimeoutUs) break;
+  }
+
+  // CTRLA 各保护位均为 Enable-Protected，必须在 ENABLE == 0 时一次性写入：
+  // SDAHOLD=2（300-600 ns，抑制长线与 ADDR=SDA/SCL 板的串扰偏斜）、
+  // LOWTOUTEN/SEXTTOEN/MEXTTOEN（SCL 低电平超时）、INACTOUT=3（~205 µs 自动回 IDLE）。
+  SERCOM2->I2CM.CTRLA.reg =
+      SERCOM_I2CM_CTRLA_MODE_I2C_MASTER |
+      SERCOM_I2CM_CTRLA_SDAHOLD(2) |
+      SERCOM_I2CM_CTRLA_LOWTOUTEN |
+      SERCOM_I2CM_CTRLA_SEXTTOEN |
+      SERCOM_I2CM_CTRLA_MEXTTOEN |
+      SERCOM_I2CM_CTRLA_INACTOUT(3);
+
+  SERCOM2->I2CM.BAUD.bit.BAUD = static_cast<uint8_t>(
+      SystemCoreClock / (2UL * kI2cClockHz) - 5UL -
+      (((SystemCoreClock / 1000000UL) * WIRE_RISE_TIME_NANOSECONDS) / (2UL * 1000UL)));
+
+  pinPeripheral(PIN_WIRE_SDA, PIO_SERCOM_ALT);
+  pinPeripheral(PIN_WIRE_SCL, PIO_SERCOM_ALT);
+
+  SERCOM2->I2CM.CTRLA.bit.ENABLE = 1;
+  waitSync(SERCOM_I2CM_SYNCBUSY_ENABLE);
+
+  SERCOM2->I2CM.STATUS.bit.BUSSTATE = 1;  // Force IDLE
+  waitSync(SERCOM_I2CM_SYNCBUSY_SYSOP);
+}
+
+// 9-clock SCL + STOP 开漏总线恢复（PA08=SDA, PA09=SCL）：
+// 当 MCU 在从机输出低电平位期间复位或遭 EMI 打断时，从机会死拉 SDA=LOW 导致 ARBLOST。
+void recoverI2cBus() {
+  SERCOM2->I2CM.CTRLA.bit.ENABLE = 0;
+  waitSync(SERCOM_I2CM_SYNCBUSY_ENABLE);
+
+  openDrainRelease(PIN_WIRE_SDA);
+  openDrainRelease(PIN_WIRE_SCL);
+  delayMicroseconds(5);
+
+  for (uint8_t pulse = 0; pulse < 9; ++pulse) {
+    openDrainLow(PIN_WIRE_SCL);
+    delayMicroseconds(5);
+    openDrainRelease(PIN_WIRE_SCL);
+    const uint32_t stretchStart = micros();
+    while (!readPinHigh(PIN_WIRE_SCL) &&
+           static_cast<uint32_t>(micros() - stretchStart) < 50UL) {
+    }
+    delayMicroseconds(5);
+  }
+
+  // 发送标准开漏 STOP 条件：SCL 高电平期间 SDA 由低变高。
+  openDrainLow(PIN_WIRE_SCL);
+  delayMicroseconds(5);
+  openDrainLow(PIN_WIRE_SDA);
+  delayMicroseconds(5);
+  openDrainRelease(PIN_WIRE_SCL);
+  delayMicroseconds(5);
+  openDrainRelease(PIN_WIRE_SDA);
+  delayMicroseconds(5);
+
+  configureSercom2Master100k();
+}
+
+void issueStop() {
+  if (!waitSync(SERCOM_I2CM_SYNCBUSY_SYSOP)) {
+    recoverI2cBus();
+    return;
+  }
+  SERCOM2->I2CM.CTRLB.reg = SERCOM_I2CM_CTRLB_CMD(3);
+  if (!waitSync(SERCOM_I2CM_SYNCBUSY_SYSOP)) {
+    recoverI2cBus();
+  }
+}
+
+bool ensureBusReady() {
+  const uint16_t status = SERCOM2->I2CM.STATUS.reg;
+  const uint8_t busState = SERCOM2->I2CM.STATUS.bit.BUSSTATE;
+  // 单主总线下发起事务前只应处于 IDLE(1) 或 OWNER(2)；若处于 UNKNOWN(0)/BUSY(3) 或残留故障位则恢复。
+  if ((SERCOM2->I2CM.INTFLAG.reg & SERCOM_I2CM_INTFLAG_ERROR) != 0 ||
+      (status & kI2cFaultStatusMask) != 0 || busState == 0 || busState == 3) {
+    recoverI2cBus();
+    if (SERCOM2->I2CM.STATUS.bit.BUSSTATE != 1) return false;
+  }
+  return waitSync(SERCOM_I2CM_SYNCBUSY_SYSOP);
+}
+
+bool startWriteAddress(uint8_t address) {
+  if (!ensureBusReady()) return false;
+  SERCOM2->I2CM.ADDR.reg = static_cast<uint32_t>(address << 1);
+  const uint32_t startUs = micros();
+  while (true) {
+    const uint8_t flags = SERCOM2->I2CM.INTFLAG.reg;
+    const uint16_t status = SERCOM2->I2CM.STATUS.reg;
+    if ((flags & SERCOM_I2CM_INTFLAG_ERROR) != 0 || (status & kI2cFaultStatusMask) != 0) {
+      recoverI2cBus();
+      return false;
+    }
+    if ((flags & SERCOM_I2CM_INTFLAG_MB) != 0) {
+      if ((status & SERCOM_I2CM_STATUS_RXNACK) != 0) {
+        issueStop();
+        return false;
+      }
+      return true;
+    }
+    if (static_cast<uint32_t>(micros() - startUs) >= kI2cByteTimeoutUs) {
+      recoverI2cBus();
+      return false;
+    }
+  }
+}
+
+bool sendMasterByte(uint8_t data) {
+  if (!waitSync(SERCOM_I2CM_SYNCBUSY_SYSOP)) {
+    recoverI2cBus();
+    return false;
+  }
+  SERCOM2->I2CM.DATA.reg = data;
+  const uint32_t startUs = micros();
+  while (true) {
+    const uint8_t flags = SERCOM2->I2CM.INTFLAG.reg;
+    const uint16_t status = SERCOM2->I2CM.STATUS.reg;
+    if ((flags & SERCOM_I2CM_INTFLAG_ERROR) != 0 || (status & kI2cFaultStatusMask) != 0) {
+      recoverI2cBus();
+      return false;
+    }
+    if ((flags & SERCOM_I2CM_INTFLAG_MB) != 0) {
+      if ((status & SERCOM_I2CM_STATUS_RXNACK) != 0) {
+        issueStop();
+        return false;
+      }
+      return true;
+    }
+    if (static_cast<uint32_t>(micros() - startUs) >= kI2cByteTimeoutUs) {
+      recoverI2cBus();
+      return false;
+    }
+  }
+}
+
+void initLowLevelBus() {
+  // 调用一次 Wire.begin() 以打开 PM->APBCMASK 与 SERCOM2 GCLK0 核心时钟，随后接管恢复与 CTRLA 配置。
+  Wire.begin();
+  initSercomSlowClock();
+  recoverI2cBus();
+}
+
+bool writeRegisterRaw(uint8_t address, uint8_t reg, uint8_t value) {
+  if (!startWriteAddress(address)) return false;
+  if (!sendMasterByte(reg)) return false;
+  if (!sendMasterByte(value)) return false;
+  issueStop();
+  return true;
+}
+
+bool readRegistersRaw(uint8_t address, uint8_t reg, uint8_t* buffer, uint8_t count) {
+  if (buffer == nullptr || count == 0) return false;
+  if (!startWriteAddress(address)) return false;
+  if (!sendMasterByte(reg)) return false;
+  if (!waitSync(SERCOM_I2CM_SYNCBUSY_SYSOP)) {
+    recoverI2cBus();
+    return false;
+  }
+
+  // Repeated START + Read Address：硬件自动在地址 ACK 后时钟读入首字节并置位 SB。
+  SERCOM2->I2CM.ADDR.reg = (static_cast<uint32_t>(address) << 1) | 1UL;
+  uint32_t startUs = micros();
+  while (true) {
+    const uint8_t flags = SERCOM2->I2CM.INTFLAG.reg;
+    const uint16_t status = SERCOM2->I2CM.STATUS.reg;
+    if ((flags & SERCOM_I2CM_INTFLAG_ERROR) != 0 || (status & kI2cFaultStatusMask) != 0) {
+      recoverI2cBus();
+      return false;
+    }
+    if ((flags & SERCOM_I2CM_INTFLAG_SB) != 0) break;
+    if ((flags & SERCOM_I2CM_INTFLAG_MB) != 0) {
+      issueStop();
+      return false;
+    }
+    if (static_cast<uint32_t>(micros() - startUs) >= (kI2cByteTimeoutUs * 2UL)) {
+      recoverI2cBus();
+      return false;
+    }
+  }
+
+  buffer[0] = static_cast<uint8_t>(SERCOM2->I2CM.DATA.bit.DATA);
+
+  for (uint8_t i = 1; i < count; ++i) {
+    if (!waitSync(SERCOM_I2CM_SYNCBUSY_SYSOP)) {
+      recoverI2cBus();
+      return false;
+    }
+    // ACKACT=0 (ACK) + CMD=2 (继续读下一字节)
+    SERCOM2->I2CM.CTRLB.reg = SERCOM_I2CM_CTRLB_CMD(2);
+    if (!waitSync(SERCOM_I2CM_SYNCBUSY_SYSOP)) {
+      recoverI2cBus();
+      return false;
+    }
+    startUs = micros();
+    while (true) {
+      const uint8_t flags = SERCOM2->I2CM.INTFLAG.reg;
+      const uint16_t status = SERCOM2->I2CM.STATUS.reg;
+      if ((flags & SERCOM_I2CM_INTFLAG_ERROR) != 0 || (status & kI2cFaultStatusMask) != 0) {
+        recoverI2cBus();
+        return false;
+      }
+      if ((flags & SERCOM_I2CM_INTFLAG_SB) != 0) break;
+      if ((flags & SERCOM_I2CM_INTFLAG_MB) != 0) {
+        issueStop();
+        return false;
+      }
+      if (static_cast<uint32_t>(micros() - startUs) >= kI2cByteTimeoutUs) {
+        recoverI2cBus();
+        return false;
+      }
+    }
+    buffer[i] = static_cast<uint8_t>(SERCOM2->I2CM.DATA.bit.DATA);
+  }
+
+  // 末字节发送 NACK (ACKACT=1) + STOP (CMD=3)
+  if (!waitSync(SERCOM_I2CM_SYNCBUSY_SYSOP)) {
+    recoverI2cBus();
+    return false;
+  }
+  SERCOM2->I2CM.CTRLB.reg = SERCOM_I2CM_CTRLB_ACKACT | SERCOM_I2CM_CTRLB_CMD(3);
+  if (!waitSync(SERCOM_I2CM_SYNCBUSY_SYSOP)) {
+    recoverI2cBus();
+    return false;
+  }
+  return true;
+}
+
+#else  // Non-SAMD Arduino fallback (e.g., AVR)
+
+void initLowLevelBus() {
+  Wire.begin();
+}
+
+bool writeRegisterRaw(uint8_t address, uint8_t reg, uint8_t value) {
   Wire.beginTransmission(address);
   Wire.write(reg);
   Wire.write(value);
   return Wire.endTransmission() == 0;
 }
 
-// 批量读 count 个连续寄存器（MPR121 支持地址自动递增）。
-// 注意：总线刻意保持 100 kHz。实测 400 kHz 在走线最长的一块板卡上读寄存器 100% 失败
-//（0.3.0 的 100 kHz 从未出现），为保全板可用不上提速，勿改回 400k。
-bool readRegisters(uint8_t address, uint8_t reg, uint8_t* buffer, uint8_t count) {
+bool readRegistersRaw(uint8_t address, uint8_t reg, uint8_t* buffer, uint8_t count) {
   Wire.beginTransmission(address);
   Wire.write(reg);
   if (Wire.endTransmission(false) != 0) return false;
@@ -25,65 +332,114 @@ bool readRegisters(uint8_t address, uint8_t reg, uint8_t* buffer, uint8_t count)
   for (uint8_t i = 0; i < count; ++i) buffer[i] = Wire.read();
   return true;
 }
-}  // namespace
+
 #endif
 
-bool Mpr121Hardware::begin() {
+}  // namespace
+#endif  // ARDUINO
+
+Mpr121Hardware::Mpr121Hardware() : lastConfig_(config::defaults()) {
+#ifndef ARDUINO
+  for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
+    hostSim_[board].regs[0x5D] = mpr121_validation::DefaultConfig2AfterReset;
+  }
+#endif
+}
+
+bool Mpr121Hardware::busWriteRegister(uint8_t board, uint8_t reg, uint8_t value) {
+  if (board >= touchmap::BoardCount) return false;
 #ifdef ARDUINO
-  Wire.begin();
-  bool allPresent = true;
-  for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
-    online_[board] = devices[board].begin(touchmap::BoardAddresses[board], &Wire);
-    initialized_[board] = online_[board];
-    if (online_[board]) {
-      // Adafruit 默认 begin() 只做了最小初始化（AUTOCONFIG 关闭）。这里补上参考固件验证过的
-      // 基线跟踪 + AUTOCONFIG 配置，让大尺寸 ITO 电极能被自动充放电校准到目标电压。
-      initialized_[board] = configureHardware(board);
-      if (!initialized_[board]) {
-        allPresent = false;
-        recordI2cError(board);
-      }
-    } else {
-      allPresent = false;
-      recordI2cError(board);
-    }
-  }
-  // 必须在 Adafruit begin() 之后设置：Adafruit_I2CDevice::begin() 内部调用 Wire.begin()，
-  // 总线速率保持 Adafruit begin() 设定的默认 100 kHz，不再提速。曾把 setClock(400kHz)
-  // 挪到 begin() 之后以提回报率（实测 touch+filtered 42→84 Hz），但真机验证发现走线最长
-  // 的一块板卡在 400k 下读寄存器 100% 失败（0.3.0 的 100k 从未出现），为保全板可用
-  // 已整体还原，详见 readRegisters 处注释。
-  return allPresent;
+  return writeRegisterRaw(touchmap::BoardAddresses[board], reg, value);
 #else
-  for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
-    online_[board] = true;
-    initialized_[board] = true;
+  HostBoardSim& sim = hostSim_[board];
+  if (!sim.present) return false;
+  if (sim.transientFailures > 0) {
+    --sim.transientFailures;
+    return false;
   }
+  if (reg == 0x80 && value == 0x63) {
+    for (uint8_t r = 0x2B; r <= 0x7F; ++r) sim.regs[r] = 0;
+    sim.regs[0x00] = 0;
+    sim.regs[0x01] = 0;
+    sim.regs[0x5C] = 0x10;
+    sim.regs[0x5D] = mpr121_validation::DefaultConfig2AfterReset;
+    sim.regs[0x5E] = 0x00;
+    return true;
+  }
+  if (reg == 0x01) {
+    sim.regs[0x01] = static_cast<uint8_t>(sim.regs[0x01] & ~(value & 0x80U));
+    return true;
+  }
+  if (reg < sizeof(sim.regs)) sim.regs[reg] = value;
   return true;
 #endif
 }
 
-bool Mpr121Hardware::configureHardware(uint8_t board) {
+bool Mpr121Hardware::busReadRegisters(uint8_t board, uint8_t reg, uint8_t* buffer,
+                                      uint8_t count) const {
+  if (board >= touchmap::BoardCount || buffer == nullptr || count == 0) return false;
 #ifdef ARDUINO
-  const uint8_t address = touchmap::BoardAddresses[board];
-  bool ok = true;
-  const auto write = [&](uint8_t reg, uint8_t registerValue) {
-    if (!writeRegister(address, reg, registerValue)) ok = false;
-  };
+  return readRegistersRaw(touchmap::BoardAddresses[board], reg, buffer, count);
+#else
+  const HostBoardSim& sim = hostSim_[board];
+  if (!sim.present) return false;
+  if (sim.transientFailures > 0) {
+    --sim.transientFailures;
+    return false;
+  }
+  if (static_cast<uint16_t>(reg) + count > sizeof(sim.regs)) return false;
+  for (uint8_t i = 0; i < count; ++i) buffer[i] = sim.regs[reg + i];
+  return true;
+#endif
+}
+
+bool Mpr121Hardware::begin() {
+#ifdef ARDUINO
+  initLowLevelBus();
+#endif
+  halted_ = false;
+  healthCursor_ = 0;
+  healthTimerInitialized_ = false;
+  bool anyReady = false;
+  for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
+    lastTouched_[board] = 0;
+    consecutiveTouchFailures_[board] = 0;
+    healthFailures_[board] = 0;
+    const bool ok = configureHardware(board);
+    online_[board] = ok;
+    initialized_[board] = ok;
+    if (ok) {
+      anyReady = true;
+    } else {
+      recordI2cError(board);
+    }
+  }
+  return anyReady;
+}
+
+bool Mpr121Hardware::configureHardware(uint8_t board) {
+  if (board >= touchmap::BoardCount) return false;
 
   // 软复位（参考固件 MprSetup 同款：写 0x80=0x63，随后 delay(1)）。
-  write(0x80, 0x63);
+  // 离线板首字节即 NACK 立即返回，不浪费 delay(1) 与后续事务，也不再经 Adafruit_MPR121 重复重置 Wire。
+  if (!busWriteRegister(board, 0x80, 0x63)) return false;
+#ifdef ARDUINO
   delay(1);
-  // 进入 Stop Mode（ECR=0），此时才能写配置寄存器。
-  write(0x5E, 0x00);
+#endif
+  // 进入 Stop Mode（ECR=0），此时才能写配置寄存器，并校验软复位后 CONFIG2(0x5D)==0x24。
+  if (!busWriteRegister(board, 0x5E, 0x00)) return false;
+  uint8_t config2 = 0;
+  if (!busReadRegisters(board, 0x5D, &config2, 1) ||
+      config2 != mpr121_validation::DefaultConfig2AfterReset) {
+    return false;
+  }
 
-  // 基线跟踪 —— 上升沿（释放方向）。
-  // 注意：参考 sketch 的 MprSetup 会把这里覆盖成它 config.h 里的 1/1/1/0
-  // （Adafruit_MPR121::begin() 里的 1/1/0x0E/0 只是它的初值，随后就被盖掉）。
-  // 但 NCLR=1 在本硬件上实测会形成「升得快、降得慢」的棘轮：每按一次 baseline 跳一格，
-  // 一路爬到 AUTOCONFIG 上限 USL*4=808，与 filtered 重合，drop 恒为 0，按键再也松不开。
-  // 所以这里有意采用 Adafruit 的 0x0E（14 个采样）压住棘轮，真机连按 87 次
-  // baseline 峰值 724、末帧 drop 回 0。改动这四个值必须刷真机复验。
+  bool ok = true;
+  const auto write = [&](uint8_t reg, uint8_t registerValue) {
+    if (!busWriteRegister(board, reg, registerValue)) ok = false;
+  };
+
+  // 基线跟踪 —— 上升沿（释放方向）：NCLR 必须是 0x0E(14)，不能是 1（防基线棘轮锁死）。
   write(0x2B, 1);     // MHDR
   write(0x2C, 1);     // NHDR
   write(0x2D, 0x0E);  // NCLR —— 必须是 14，不能是 1
@@ -102,190 +458,266 @@ bool Mpr121Hardware::configureHardware(uint8_t board) {
   write(0x5B, 0x11);
 
   // CONFIG1：FFI=0（6 个采样，丢掉最高最低后取平均）、CDC=0。
-  // 必须与 AUTOCONFIG0 的 FFI 位保持一致，否则自动配置会失败。
   write(0x5C, 0x00);
 
   // CONFIG2：CDT=1（0.5µs）、SFI=2（10 个采样）、ESI=0（1ms），合成 0x30。
-  // CDT 不能是 0：数据手册里 0 非法。applyConfig 每帧重写 SFI/ESI 时必须保留这三个位，
-  // 否则充放电时长骤降、filtered 变小，表现就是要按很大面积才触发。
-  // SFI=2 是参考固件 SECOND_FILTER_ITERATIONS 的取值，它同时决定触摸响应时间。
   write(0x5D, static_cast<uint8_t>((mpr121_validation::ChargeDischargeTime << 5) |
                                    (mpr121_validation::DefaultSfi << 3) |
                                    mpr121_validation::DefaultEsi));
 
-  // 自动配置（AN3889）：FFI<<6 | RETRY<<4 | BVA<<2 | ARE<<1 | ACE
-  // 0 | 0 | 2<<2 | 1<<1 | 1 = 0b00001011。ARE/ACE 让 MPR121 自动搜索每电极的充放电电流/时间。
+  // 自动配置（AN3889）：ARE/ACE 让 MPR121 自动搜索每电极的充放电电流/时间。
   write(0x7B, 0x0B);
-  write(0x7C, 0x00);  // SCTS=0：保留每电极 CDT 搜索（信号质量更好）
+  write(0x7C, 0x00);  // SCTS=0：保留每电极 CDT 搜索
   write(0x7D, 202);   // USL（3.3V）
   write(0x7F, 182);   // TL
   write(0x7E, 131);   // LSL
 
   // CL=10（baseline 追踪 + 首值装载）、ELE_EN=12，即参考固件的 0x8C。
-  write(0x5E, 0x8C);
+  write(0x5E, mpr121_validation::RunningEcr);
   return ok;
-#else
-  (void)board;
+}
+
+bool Mpr121Hardware::applyBoardConfig(uint8_t board, const config::Config& value) {
+  if (board >= touchmap::BoardCount) return false;
+  bool boardSuccess = true;
+  const auto writeChecked = [&](uint8_t reg, uint8_t registerValue) {
+    const bool success = busWriteRegister(board, reg, registerValue);
+    if (!success) recordI2cError(board);
+    boardSuccess = success && boardSuccess;
+  };
+  writeChecked(0x5E, 0);
+  for (uint8_t channel = 0; channel < 12; ++channel) {
+    uint16_t delta = config::touchDelta(value, board, 0);
+    const int8_t key = config::keyForChannel(value, board, channel);
+    if (key >= 0) delta = config::touchDelta(value, board, value.electrodeOffsets[key]);
+    uint8_t hardwareDelta = 0;
+    uint8_t hardwareRelease = 0;
+    if (!mpr121_validation::toHardwareThresholds(
+            delta, mpr121_validation::SoftwareHysteresis, &hardwareDelta, &hardwareRelease)) {
+      initialized_[board] = false;
+      return false;
+    }
+    writeChecked(static_cast<uint8_t>(0x41 + channel * 2), hardwareDelta);
+    writeChecked(static_cast<uint8_t>(0x42 + channel * 2), hardwareRelease);
+  }
+  const config::BoardConfig& boardConfig = value.boards[board];
+  writeChecked(0x5B, static_cast<uint8_t>((boardConfig.releaseDebounce << 4) |
+                                          boardConfig.touchDebounce));
+  // CONFIG2 = CDT<<5 | SFI<<3 | ESI，必须保留 CDT=1（0.5µs）。
+  writeChecked(0x5D, static_cast<uint8_t>((mpr121_validation::ChargeDischargeTime << 5) |
+                                          (boardConfig.sfi << 3) | boardConfig.esi));
+  writeChecked(0x5E, mpr121_validation::RunningEcr);
+  initialized_[board] = boardSuccess;
+  if (!boardSuccess) lastTouched_[board] = 0;
+  return boardSuccess;
+}
+
+bool Mpr121Hardware::reinitBoard(uint8_t board) {
+  if (board >= touchmap::BoardCount) return false;
+  if (!configureHardware(board)) {
+    online_[board] = false;
+    initialized_[board] = false;
+    lastTouched_[board] = 0;
+    return false;
+  }
+  online_[board] = true;
+  if (!applyBoardConfig(board, lastConfig_)) {
+    initialized_[board] = false;
+    lastTouched_[board] = 0;
+    return false;
+  }
+  initialized_[board] = true;
+  consecutiveTouchFailures_[board] = 0;
+  healthFailures_[board] = 0;
   return true;
-#endif
 }
 
 void Mpr121Hardware::resetAll() {
-#ifdef ARDUINO
+  halted_ = false;
   for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
-    if (!online_[board]) {
-      initialized_[board] = false;
-      recordI2cError(board);
-      continue;
-    }
-    // 参考固件 cmd_RSET() 对每块芯片重跑完整 MprSetup，不只是软复位。
-    // 软复位（0x80=0x63）会把 AUTOCONFIG、USL/TL/LSL、CONFIG1/2、baseline 追踪寄存器
-    // 全部打回 POR 默认值；只做软复位再 applyConfig，芯片就停在「无自动配置、
-    // CDT=0、16µA 固定充电」的状态，大尺寸 ITO 电极充不满，游戏里要按很大面积才有反应。
-    initialized_[board] = configureHardware(board);
-    if (!initialized_[board]) recordI2cError(board);
+    lastTouched_[board] = 0;
+    consecutiveTouchFailures_[board] = 0;
+    healthFailures_[board] = 0;
+    // 无条件重探测所有 4 块板（包括此前离线的板卡），并重跑完整 configureHardware。
+    const bool ok = configureHardware(board);
+    online_[board] = ok;
+    initialized_[board] = ok;
+    if (!ok) recordI2cError(board);
   }
-#else
-  for (uint8_t board = 0; board < touchmap::BoardCount; ++board) initialized_[board] = true;
-#endif
 }
 
 void Mpr121Hardware::haltAll() {
-#ifdef ARDUINO
+  halted_ = true;
   for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
-    if (!online_[board] || !writeRegister(touchmap::BoardAddresses[board], 0x5E, 0)) {
+    lastTouched_[board] = 0;
+    consecutiveTouchFailures_[board] = 0;
+    if (!online_[board] || !busWriteRegister(board, 0x5E, 0)) {
       recordI2cError(board);
     }
   }
-#endif
 }
 
 bool Mpr121Hardware::applyConfig(const config::Config& value) {
   if (!config::validate(value)) return false;
-#ifdef ARDUINO
-  bool allSuccess = true;
+  // 先校验所有通道阈值均可表示，避免写到一半才发现配置越界。
   for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
-    if (!online_[board]) {
-      allSuccess = false;
-      initialized_[board] = false;
-      recordI2cError(board);
-      continue;
-    }
-    bool boardSuccess = true;
-    const uint8_t address = touchmap::BoardAddresses[board];
-    const auto writeChecked = [&](uint8_t reg, uint8_t registerValue) {
-      const bool success = writeRegister(address, reg, registerValue);
-      if (!success) recordI2cError(board);
-      boardSuccess = success && boardSuccess;
-    };
-    writeChecked(0x5E, 0);
     for (uint8_t channel = 0; channel < 12; ++channel) {
       uint16_t delta = config::touchDelta(value, board, 0);
       const int8_t key = config::keyForChannel(value, board, channel);
       if (key >= 0) delta = config::touchDelta(value, board, value.electrodeOffsets[key]);
-      const uint16_t release = config::releaseDelta(delta, mpr121_validation::SoftwareHysteresis);
-      uint8_t hardwareDelta = 0;
-      uint8_t hardwareRelease = 0;
-      if (!mpr121_validation::toHardwareThreshold(delta, &hardwareDelta) ||
-          !mpr121_validation::toHardwareThreshold(release, &hardwareRelease)) {
-        initialized_[board] = false;
-        allSuccess = false;
+      uint8_t hwTouch = 0;
+      uint8_t hwRelease = 0;
+      if (!mpr121_validation::toHardwareThresholds(
+              delta, mpr121_validation::SoftwareHysteresis, &hwTouch, &hwRelease)) {
         return false;
       }
-      writeChecked(static_cast<uint8_t>(0x41 + channel * 2), hardwareDelta);
-      writeChecked(static_cast<uint8_t>(0x42 + channel * 2), hardwareRelease);
     }
-    const config::BoardConfig& boardConfig = value.boards[board];
-    writeChecked(0x5B, static_cast<uint8_t>((boardConfig.releaseDebounce << 4) |
-                                            boardConfig.touchDebounce));
-    // CONFIG2 = CDT<<5 | SFI<<3 | ESI。CDT 必须在写 SFI/ESI 时保留下来：
-    // 参考固件用 CDT=1（0.5µs），而 CDT=0 是数据手册里的非法值。整字节覆盖会把 CDT 清零，
-    // 充放电时间骤降，filtered 变小，表现为游戏里要按很大面积才触发。
-    writeChecked(0x5D, static_cast<uint8_t>((mpr121_validation::ChargeDischargeTime << 5) |
-                                            (boardConfig.sfi << 3) | boardConfig.esi));
-    writeChecked(0x5E, 0x8C);
-    initialized_[board] = boardSuccess;
-    allSuccess = boardSuccess && allSuccess;
   }
-  return allSuccess;
-#else
-  (void)value;
-  return allOnline();
-#endif
+
+  halted_ = false;
+  lastConfig_ = value;
+  for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
+    if (!online_[board] || !initialized_[board]) {
+      // 重探测此前离线或失步的板卡。
+      if (!configureHardware(board)) {
+        online_[board] = false;
+        initialized_[board] = false;
+        lastTouched_[board] = 0;
+        recordI2cError(board);
+        continue;
+      }
+      online_[board] = true;
+    }
+    applyBoardConfig(board, value);
+  }
+  // 支持多板降级运行：只要至少 1 块板初始化成功即允许工作，离线板输出 0 并在 chip_status 上报。
+  return anyInitialized();
 }
 
 bool Mpr121Hardware::startAll(const config::Config& value) { return applyConfig(value); }
 
 uint16_t Mpr121Hardware::filtered(uint8_t board, uint8_t channel) const {
-#ifdef ARDUINO
-  if (board < touchmap::BoardCount && channel < 12 && online_[board]) {
-    return devices[board].filteredData(channel);
-  }
-#else
-  if (board < touchmap::BoardCount && channel < 12) return hostFiltered_[board * 12 + channel];
-#endif
-  return 0;
+  if (board >= touchmap::BoardCount || channel >= 12 || !online_[board]) return 0;
+  uint8_t raw[2] = {};
+  if (!busReadRegisters(board, static_cast<uint8_t>(0x04 + channel * 2), raw, 2)) return 0;
+  const uint16_t value =
+      static_cast<uint16_t>(raw[0]) | (static_cast<uint16_t>(raw[1]) << 8);
+  return value <= 1023 ? value : 0;
 }
 
 uint16_t Mpr121Hardware::baseline(uint8_t board, uint8_t channel) const {
-#ifdef ARDUINO
-  if (board < touchmap::BoardCount && channel < 12 && online_[board]) {
-    return devices[board].baselineData(channel);
-  }
-#else
-  if (board < touchmap::BoardCount && channel < 12) return hostBaseline_[board * 12 + channel];
+  if (board >= touchmap::BoardCount || channel >= 12 || !online_[board]) return 0;
+  uint8_t base = 0;
+  if (!busReadRegisters(board, static_cast<uint8_t>(0x1E + channel), &base, 1)) return 0;
+  uint16_t value = static_cast<uint16_t>(base) << 2;
+#ifndef ARDUINO
+  value = static_cast<uint16_t>(value | hostBaselineRemainder_[board * 12 + channel]);
 #endif
-  return 0;
+  return value;
 }
 
 bool Mpr121Hardware::readSignal(uint8_t board, uint8_t channel, uint16_t* f, uint16_t* b) {
   if (board >= touchmap::BoardCount || channel >= 12 || !f || !b || !online_[board]) return false;
-#ifdef ARDUINO
-  uint8_t raw[2], base;
-  if (!readRegisters(touchmap::BoardAddresses[board], 0x04 + channel * 2, raw, 2) ||
-      !readRegisters(touchmap::BoardAddresses[board], 0x1E + channel, &base, 1)) {
+  uint8_t raw[2] = {};
+  uint8_t base = 0;
+  if (!busReadRegisters(board, static_cast<uint8_t>(0x04 + channel * 2), raw, 2) ||
+      !busReadRegisters(board, static_cast<uint8_t>(0x1E + channel), &base, 1)) {
     recordI2cError(board);
     return false;
   }
   *f = static_cast<uint16_t>(raw[0]) | (static_cast<uint16_t>(raw[1]) << 8);
   *b = static_cast<uint16_t>(base) << 2;
-#else
-  *f = filtered(board, channel);
-  *b = baseline(board, channel);
+#ifndef ARDUINO
+  *b = static_cast<uint16_t>(*b | hostBaselineRemainder_[board * 12 + channel]);
 #endif
-  return *f > 0 && *f <= 1023 && *b > 0 && *b <= 1023;
+  if (*f > 1023) {
+    recordI2cError(board);
+    *f = 0;
+    return false;
+  }
+  return *f > 0 && *b > 0 && *b <= 1023;
+}
+
+bool Mpr121Hardware::readAndHealTouchStatus(uint8_t board, uint16_t* cleanBits) {
+  if (board >= touchmap::BoardCount || cleanBits == nullptr || !online_[board]) return false;
+  uint8_t raw[2] = {};
+  if (!busReadRegisters(board, 0x00, raw, 2)) {
+    recordI2cError(board);
+    return false;
+  }
+  const uint16_t raw16 =
+      static_cast<uint16_t>(raw[0]) | (static_cast<uint16_t>(raw[1]) << 8);
+  if ((raw16 & mpr121_validation::TouchOverCurrentFlag) != 0) {
+    // OVCF 置位时芯片已锁死在 Stop Mode：写 0x01=0x80 清标志、记错误并单板重初始化自愈。
+    busWriteRegister(board, 0x01, 0x80);
+    recordI2cError(board);
+    reinitBoard(board);
+  }
+  *cleanBits = static_cast<uint16_t>(raw16 & mpr121_validation::TouchChannelMask);
+  return true;
 }
 
 bool Mpr121Hardware::readTouchStatus(uint8_t board, uint16_t* value) {
   if (board >= touchmap::BoardCount || !value || !online_[board]) return false;
-#ifdef ARDUINO
-  uint8_t raw[2];
-  if (!readRegisters(touchmap::BoardAddresses[board], 0x00, raw, 2)) {
-    recordI2cError(board);
-    return false;
-  }
-  *value = static_cast<uint16_t>(raw[0]) | (static_cast<uint16_t>(raw[1]) << 8);
-#else
-  *value = 0;
-#endif
+  uint16_t clean = 0;
+  if (!readAndHealTouchStatus(board, &clean)) return false;
+  consecutiveTouchFailures_[board] = 0;
+  lastTouched_[board] = clean;
+  *value = clean;
   return true;
 }
 
-uint16_t Mpr121Hardware::touched(uint8_t board) const {
-#ifdef ARDUINO
+uint16_t Mpr121Hardware::touched(uint8_t board) {
   if (board >= touchmap::BoardCount || !online_[board]) return 0;
-  const uint8_t address = touchmap::BoardAddresses[board];
-  Wire.beginTransmission(address);
-  Wire.write(0x00);
-  if (Wire.endTransmission(false) != 0) return 0;
-  if (Wire.requestFrom(address, static_cast<uint8_t>(2)) != 2) return 0;
-  const uint8_t lo = Wire.read();
-  const uint8_t hi = Wire.read();
-  return static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8);
-#else
-  (void)board;
+  uint16_t clean = 0;
+  if (readAndHealTouchStatus(board, &clean)) {
+    consecutiveTouchFailures_[board] = 0;
+    lastTouched_[board] = clean;
+    return clean;
+  }
+  if (consecutiveTouchFailures_[board] < 255) ++consecutiveTouchFailures_[board];
+  if (consecutiveTouchFailures_[board] <= mpr121_validation::MaxTouchDeglitchFailures) {
+    return lastTouched_[board];
+  }
+  lastTouched_[board] = 0;
   return 0;
-#endif
+}
+
+void Mpr121Hardware::pollHealth(uint32_t nowMs) {
+  if (halted_) return;
+  if (healthTimerInitialized_ &&
+      static_cast<uint32_t>(nowMs - lastHealthPollMs_) < mpr121_validation::HealthPollIntervalMs) {
+    return;
+  }
+  healthTimerInitialized_ = true;
+  lastHealthPollMs_ = nowMs;
+
+  const uint8_t board = healthCursor_;
+  healthCursor_ = static_cast<uint8_t>((healthCursor_ + 1) % touchmap::BoardCount);
+
+  if (!online_[board] || !initialized_[board]) {
+    reinitBoard(board);
+    return;
+  }
+
+  uint8_t ecr = 0;
+  if (!busReadRegisters(board, 0x5E, &ecr, 1)) {
+    recordI2cError(board);
+    if (healthFailures_[board] < 255) ++healthFailures_[board];
+    if (healthFailures_[board] >= 2) {
+      online_[board] = false;
+      initialized_[board] = false;
+      lastTouched_[board] = 0;
+    }
+    return;
+  }
+
+  healthFailures_[board] = 0;
+  if (ecr != mpr121_validation::RunningEcr) {
+    // ESD 或瞬时掉电导致单块 MPR121 POR 复位回 ECR=0x00：记录并自动单板恢复。
+    recordI2cError(board);
+    reinitBoard(board);
+  }
 }
 
 void Mpr121Hardware::snapshot(uint16_t filteredValues[touchmap::ChannelCount],
@@ -293,53 +725,60 @@ void Mpr121Hardware::snapshot(uint16_t filteredValues[touchmap::ChannelCount],
                               uint8_t status[touchmap::BoardCount]) {
   for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
     status[board] = static_cast<uint8_t>((online_[board] ? 1 : 0) |
-                                         (initialized_[board] ? 2 : 0) |
-                                         (i2cErrorSinceSnapshot_[board] ? 8 : 0));
+                                         (initialized_[board] ? 2 : 0));
     if (!online_[board]) {
       for (uint8_t channel = 0; channel < 12; ++channel) {
         const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
         filteredValues[index] = 0;
         baselineValues[index] = 0;
       }
+      if (i2cErrorSinceSnapshot_[board]) status[board] |= 8;
+      i2cErrorSinceSnapshot_[board] = false;
       continue;
     }
-#ifdef ARDUINO
-    const uint8_t address = touchmap::BoardAddresses[board];
 
-    // 批量读 filtered（0x04-0x1B，24 字节）与 baseline（0x1E-0x29，12 字节），
-    // 避免逐寄存器走 Adafruit BusIO 带来的大量 I2C 开销。
     uint8_t filteredRaw[24] = {};
     uint8_t baselineRaw[12] = {};
-    if (!readRegisters(address, 0x04, filteredRaw, 24)) {
+    if (!busReadRegisters(board, 0x04, filteredRaw, 24)) {
       recordI2cError(board);
       for (uint8_t channel = 0; channel < 12; ++channel) {
         const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
         filteredValues[index] = 0;
         baselineValues[index] = 0;
       }
+      if (i2cErrorSinceSnapshot_[board]) status[board] |= 8;
+      i2cErrorSinceSnapshot_[board] = false;
       continue;
     }
-    const bool baselineOk = readRegisters(address, 0x1E, baselineRaw, 12);
+
+    const bool baselineOk = busReadRegisters(board, 0x1E, baselineRaw, 12);
     if (!baselineOk) recordI2cError(board);
+    bool corruptFiltered = false;
     for (uint8_t channel = 0; channel < 12; ++channel) {
       const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
-      filteredValues[index] = static_cast<uint16_t>(filteredRaw[channel * 2]) |
-                              (static_cast<uint16_t>(filteredRaw[channel * 2 + 1]) << 8);
-      baselineValues[index] = baselineOk
-                                  ? static_cast<uint16_t>(baselineRaw[channel]) << 2
-                                  : 0;
-      if (baselineValues[index] != 0) status[board] |= 4;
-    }
-    i2cErrorSinceSnapshot_[board] = false;
-#else
-    for (uint8_t channel = 0; channel < 12; ++channel) {
-      const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
-      filteredValues[index] = hostFiltered_[index];
-      baselineValues[index] = hostBaseline_[index];
-      if (baselineValues[index] != 0) status[board] |= 4;
-    }
-    i2cErrorSinceSnapshot_[board] = false;
+      const uint16_t rawFiltered =
+          static_cast<uint16_t>(filteredRaw[channel * 2]) |
+          (static_cast<uint16_t>(filteredRaw[channel * 2 + 1]) << 8);
+      if (rawFiltered > 1023) {
+        filteredValues[index] = 0;
+        corruptFiltered = true;
+      } else {
+        filteredValues[index] = rawFiltered;
+      }
+      uint16_t decodedBaseline =
+          baselineOk ? static_cast<uint16_t>(baselineRaw[channel]) << 2 : 0;
+#ifndef ARDUINO
+      if (baselineOk) {
+        decodedBaseline = static_cast<uint16_t>(decodedBaseline | hostBaselineRemainder_[index]);
+      }
 #endif
+      baselineValues[index] = decodedBaseline;
+      if (baselineValues[index] != 0) status[board] |= 4;
+    }
+    if (corruptFiltered) recordI2cError(board);
+    // 必须在本次快照全部寄存器读取与校验完成后再置 bit3 并清锁存，避免当帧 I2C 错误被吞。
+    if (i2cErrorSinceSnapshot_[board]) status[board] |= 8;
+    i2cErrorSinceSnapshot_[board] = false;
   }
 }
 
@@ -350,51 +789,63 @@ void Mpr121Hardware::snapshotPartial(uint16_t filteredValues[touchmap::ChannelCo
                                      const bool* boardEnabled) {
   for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
     status[board] = static_cast<uint8_t>((online_[board] ? 1 : 0) |
-                                         (initialized_[board] ? 2 : 0) |
-                                         (i2cErrorSinceSnapshot_[board] ? 8 : 0));
-    const bool boardActive = boardEnabled != nullptr && board < touchmap::BoardCount && boardEnabled[board];
+                                         (initialized_[board] ? 2 : 0));
+    const bool boardActive =
+        boardEnabled != nullptr && board < touchmap::BoardCount && boardEnabled[board];
     if (!online_[board] || !boardActive || (!wantFiltered && !wantBaseline)) {
-      // 整板被掩码 / 无字段需求：不发起任何 I2C 事务，数据置零，状态只报无需读寄存器的位。
       for (uint8_t channel = 0; channel < 12; ++channel) {
         const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
         filteredValues[index] = 0;
         baselineValues[index] = 0;
       }
+      if (i2cErrorSinceSnapshot_[board]) status[board] |= 8;
+      i2cErrorSinceSnapshot_[board] = false;
       continue;
     }
-#ifdef ARDUINO
-    const uint8_t address = touchmap::BoardAddresses[board];
+
     uint8_t filteredRaw[24] = {};
     uint8_t baselineRaw[12] = {};
     bool filteredOk = true;
     bool baselineOk = true;
     if (wantFiltered) {
-      filteredOk = readRegisters(address, 0x04, filteredRaw, 24);
+      filteredOk = busReadRegisters(board, 0x04, filteredRaw, 24);
       if (!filteredOk) recordI2cError(board);
     }
     if (wantBaseline) {
-      baselineOk = readRegisters(address, 0x1E, baselineRaw, 12);
+      baselineOk = busReadRegisters(board, 0x1E, baselineRaw, 12);
       if (!baselineOk) recordI2cError(board);
     }
+    bool corruptFiltered = false;
     for (uint8_t channel = 0; channel < 12; ++channel) {
       const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
-      filteredValues[index] = filteredOk
-                                  ? static_cast<uint16_t>(filteredRaw[channel * 2]) |
-                                        (static_cast<uint16_t>(filteredRaw[channel * 2 + 1]) << 8)
-                                  : 0;
-      baselineValues[index] = baselineOk ? static_cast<uint16_t>(baselineRaw[channel]) << 2 : 0;
-      if (baselineValues[index] != 0) status[board] |= 4;
-    }
-    i2cErrorSinceSnapshot_[board] = false;
-#else
-    for (uint8_t channel = 0; channel < 12; ++channel) {
-      const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
-      filteredValues[index] = wantFiltered ? hostFiltered_[index] : 0;
-      baselineValues[index] = wantBaseline ? hostBaseline_[index] : 0;
-      if (baselineValues[index] != 0) status[board] |= 4;
-    }
-    i2cErrorSinceSnapshot_[board] = false;
+      if (wantFiltered && filteredOk) {
+        const uint16_t rawFiltered =
+            static_cast<uint16_t>(filteredRaw[channel * 2]) |
+            (static_cast<uint16_t>(filteredRaw[channel * 2 + 1]) << 8);
+        if (rawFiltered > 1023) {
+          filteredValues[index] = 0;
+          corruptFiltered = true;
+        } else {
+          filteredValues[index] = rawFiltered;
+        }
+      } else {
+        filteredValues[index] = 0;
+      }
+
+      if (wantBaseline && baselineOk) {
+        uint16_t decodedBaseline = static_cast<uint16_t>(baselineRaw[channel]) << 2;
+#ifndef ARDUINO
+        decodedBaseline = static_cast<uint16_t>(decodedBaseline | hostBaselineRemainder_[index]);
 #endif
+        baselineValues[index] = decodedBaseline;
+      } else {
+        baselineValues[index] = 0;
+      }
+      if (baselineValues[index] != 0) status[board] |= 4;
+    }
+    if (corruptFiltered) recordI2cError(board);
+    if (i2cErrorSinceSnapshot_[board]) status[board] |= 8;
+    i2cErrorSinceSnapshot_[board] = false;
   }
 }
 
@@ -408,6 +859,24 @@ bool Mpr121Hardware::boardOnline(uint8_t board) const {
   return board < touchmap::BoardCount && online_[board];
 }
 
+bool Mpr121Hardware::boardInitialized(uint8_t board) const {
+  return board < touchmap::BoardCount && initialized_[board];
+}
+
+bool Mpr121Hardware::anyInitialized() const {
+  for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
+    if (online_[board] && initialized_[board]) return true;
+  }
+  return false;
+}
+
+bool Mpr121Hardware::allInitialized() const {
+  for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
+    if (!online_[board] || !initialized_[board]) return false;
+  }
+  return true;
+}
+
 bool Mpr121Hardware::allOnline() const {
   for (uint8_t board = 0; board < touchmap::BoardCount; ++board) {
     if (!online_[board]) return false;
@@ -419,8 +888,11 @@ void Mpr121Hardware::setHostSample(uint8_t board, uint8_t channel,
                                    uint16_t filteredValue, uint16_t baselineValue) {
 #ifndef ARDUINO
   if (board < touchmap::BoardCount && channel < 12) {
-    hostFiltered_[board * 12 + channel] = filteredValue;
-    hostBaseline_[board * 12 + channel] = baselineValue;
+    const uint8_t index = static_cast<uint8_t>(board * 12 + channel);
+    hostSim_[board].regs[0x04 + channel * 2] = static_cast<uint8_t>(filteredValue & 0xFF);
+    hostSim_[board].regs[0x04 + channel * 2 + 1] = static_cast<uint8_t>((filteredValue >> 8) & 0xFF);
+    hostSim_[board].regs[0x1E + channel] = static_cast<uint8_t>(baselineValue >> 2);
+    hostBaselineRemainder_[index] = static_cast<uint8_t>(baselineValue & 0x03U);
   }
 #else
   (void)board;
@@ -429,3 +901,36 @@ void Mpr121Hardware::setHostSample(uint8_t board, uint8_t channel,
   (void)baselineValue;
 #endif
 }
+
+#ifndef ARDUINO
+void Mpr121Hardware::setHostBoardPresent(uint8_t board, bool present) {
+  if (board < touchmap::BoardCount) hostSim_[board].present = present;
+}
+
+void Mpr121Hardware::injectHostI2cFailures(uint8_t board, uint8_t count) {
+  if (board < touchmap::BoardCount) hostSim_[board].transientFailures = count;
+}
+
+void Mpr121Hardware::setHostTouchStatusRaw(uint8_t board, uint16_t raw16) {
+  if (board < touchmap::BoardCount) {
+    hostSim_[board].regs[0x00] = static_cast<uint8_t>(raw16 & 0xFF);
+    hostSim_[board].regs[0x01] = static_cast<uint8_t>((raw16 >> 8) & 0xFF);
+  }
+}
+
+void Mpr121Hardware::setHostRegister(uint8_t board, uint8_t reg, uint8_t value) {
+  if (board < touchmap::BoardCount && reg < sizeof(hostSim_[board].regs)) {
+    hostSim_[board].regs[reg] = value;
+    if (reg >= 0x1E && reg < 0x1E + 12) {
+      hostBaselineRemainder_[board * 12 + (reg - 0x1E)] = 0;
+    }
+  }
+}
+
+uint8_t Mpr121Hardware::hostRegister(uint8_t board, uint8_t reg) const {
+  if (board < touchmap::BoardCount && reg < sizeof(hostSim_[board].regs)) {
+    return hostSim_[board].regs[reg];
+  }
+  return 0;
+}
+#endif
