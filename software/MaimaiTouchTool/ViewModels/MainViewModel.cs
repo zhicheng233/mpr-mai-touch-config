@@ -1096,7 +1096,8 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         var operation = events.SendRequestAndWaitForEventAsync((byte)ProtocolConstants.FrameType.Calibrate, new CalibratePayload(0, 0).Encode(), (byte)ProtocolConstants.FrameType.CalDone, TimeSpan.FromSeconds(61), cancellationToken);
         while (!operation.IsCompleted)
         {
-            await Task.Delay(250, cancellationToken);
+            await Task.WhenAny(operation, Task.Delay(250));
+            if (operation.IsCompleted) break;
             CalibrationDeadlineMs = (uint)Math.Max(0, CalibrationDeadlineMs - 250);
             CalibrationProgress = 0.1 + 0.8 * (1 - CalibrationDeadlineMs / 60000d);
         }
