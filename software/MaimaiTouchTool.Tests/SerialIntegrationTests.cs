@@ -457,4 +457,242 @@ public sealed class SerialIntegrationTests
         }
         throw new TimeoutException("Condition was not met within the timeout.");
     }
+
+    [Fact]
+    public async Task OpenAsyncDisposesSerialHandleWhenCancelledAfterBlockingOpenReturns()
+    {
+        using var cts = new CancellationTokenSource();
+        var handle = new CancelDuringOpenHandle(cts);
+        await using var stream = new SerialByteStream("COM_RACE", () => handle);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.OpenAsync(cts.Token));
+
+        Assert.True(handle.OpenCalled);
+        Assert.True(handle.CloseCalled);
+        Assert.True(handle.DisposeCalled);
+        Assert.False(handle.IsOpen);
+    }
+
+    [Fact]
+    public async Task WriteFailureTransitionsTransportToDisconnectedForRequestsAndEvents()
+    {
+        await using var reqInner = new FakeSerialEndpoint();
+        var reqFaultStream = new FaultingWriteByteStream(reqInner);
+        var reqTransport = new SerialTransport(reqFaultStream);
+        await reqTransport.ConnectAsync();
+        await reqTransport.SendRequestAsync((byte)ProtocolConstants.FrameType.Version, []);
+        await reqTransport.SendRequestAsync((byte)ProtocolConstants.FrameType.EnterConfig, []);
+
+        reqFaultStream.FailWrites = true;
+        await Assert.ThrowsAsync<IOException>(() =>
+            reqTransport.SendRequestAsync((byte)ProtocolConstants.FrameType.GetConfig, []));
+        Assert.Equal(TransportState.Disconnected, reqTransport.State);
+
+        await using var calInner = new FakeSerialEndpoint();
+        var calFaultStream = new FaultingWriteByteStream(calInner);
+        var calTransport = new SerialTransport(calFaultStream);
+        await calTransport.ConnectAsync();
+        await calTransport.SendRequestAsync((byte)ProtocolConstants.FrameType.Version, []);
+        await calTransport.SendRequestAsync((byte)ProtocolConstants.FrameType.EnterConfig, []);
+
+        calFaultStream.FailWrites = true;
+        await Assert.ThrowsAsync<IOException>(() =>
+            calTransport.SendRequestAndWaitForEventAsync(
+                (byte)ProtocolConstants.FrameType.Calibrate,
+                new CalibratePayload(0, 0).Encode(),
+                (byte)ProtocolConstants.FrameType.CalDone,
+                TimeSpan.FromSeconds(5)));
+        Assert.Equal(TransportState.Disconnected, calTransport.State);
+    }
+
+    [Fact]
+    public async Task CalibrateAutoRecoversViaEnterConfigAfterFirmwareIdleTimeout()
+    {
+        await using var endpoint = new FakeSerialEndpoint();
+        var transport = await EnterConfigAsync(endpoint, TimeSpan.FromMilliseconds(120));
+
+        // 模拟 30s 无操作：固件已静默退回 GAME 模式，CALIBRATE 初次请求会被静默丢弃。
+        endpoint.ForceMode(ProtocolConstants.DeviceMode.Game);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var result = await transport.SendRequestAndWaitForEventAsync(
+            (byte)ProtocolConstants.FrameType.Calibrate,
+            new CalibratePayload(0, 0).Encode(),
+            (byte)ProtocolConstants.FrameType.CalDone,
+            TimeSpan.FromSeconds(30));
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"Expected fast recovery, took {sw.Elapsed}.");
+        Assert.Equal((byte)ProtocolConstants.FrameType.Ack, result.Ack.Type);
+        Assert.Equal(CalibrationStatus.Success, CalDonePayload.Decode(result.Event.Payload).Status);
+        Assert.Equal(TransportState.Config, transport.State);
+        Assert.Equal(ProtocolConstants.DeviceMode.ConfigIdle, endpoint.Mode);
+        Assert.True(endpoint.Requests.Count(r => r.Type == (byte)ProtocolConstants.FrameType.EnterConfig) >= 2);
+    }
+
+    [Fact]
+    public async Task CalibrateBoundsEventWaitByAckDeadlineHandlesCoalescedChunksAndAbortsCleanlyOnCancel()
+    {
+        // 1) ACK 携带 calibration_deadline_ms=60ms 且不发 CAL_DONE：即便调用方传 30s eventTimeout，也必须按 deadline + grace 快速超时。
+        await using var deadlineStream = new ScriptedCalibrationStream(deadlineMs: 60, emitCalDone: false, coalesceCalDoneWithAck: false);
+        var deadlineTransport = new SerialTransport(deadlineStream)
+        {
+            CommandTimeout = TimeSpan.FromMilliseconds(200),
+            CalibrationDeadlineGrace = TimeSpan.FromMilliseconds(80),
+        };
+        deadlineTransport.SetOperationState(TransportState.Config);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            deadlineTransport.SendRequestAndWaitForEventAsync(
+                (byte)ProtocolConstants.FrameType.Calibrate,
+                new CalibratePayload(0, 0).Encode(),
+                (byte)ProtocolConstants.FrameType.CalDone,
+                TimeSpan.FromSeconds(30)));
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Expected deadline-bounded timeout, took {sw.Elapsed}.");
+        Assert.Equal(TransportState.Config, deadlineTransport.State);
+
+        // 2) ACK 与 CAL_DONE 在同一次底层 ReadAsync 中粘包返回：Phase 1 -> Phase 2 共享解析器，不能漏掉 CAL_DONE。
+        await using var coalescedStream = new ScriptedCalibrationStream(deadlineMs: 100, emitCalDone: true, coalesceCalDoneWithAck: true);
+        var coalescedTransport = new SerialTransport(coalescedStream);
+        coalescedTransport.SetOperationState(TransportState.Config);
+        var (ack, done) = await coalescedTransport.SendRequestAndWaitForEventAsync(
+            (byte)ProtocolConstants.FrameType.Calibrate,
+            new CalibratePayload(0, 0).Encode(),
+            (byte)ProtocolConstants.FrameType.CalDone,
+            TimeSpan.FromSeconds(2));
+        Assert.Equal((byte)ProtocolConstants.FrameType.Ack, ack.Type);
+        Assert.Equal((byte)ProtocolConstants.FrameType.CalDone, done.Type);
+        Assert.Equal(TransportState.Config, coalescedTransport.State);
+
+        // 3) Phase 2 等待 CAL_DONE 期间用户取消：触发 Abort 并将状态置为 Disconnected。
+        await using var cancelStream = new ScriptedCalibrationStream(deadlineMs: 10_000, emitCalDone: false, coalesceCalDoneWithAck: false);
+        var cancelTransport = new SerialTransport(cancelStream);
+        cancelTransport.SetOperationState(TransportState.Config);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            cancelTransport.SendRequestAndWaitForEventAsync(
+                (byte)ProtocolConstants.FrameType.Calibrate,
+                new CalibratePayload(0, 0).Encode(),
+                (byte)ProtocolConstants.FrameType.CalDone,
+                TimeSpan.FromSeconds(30),
+                cts.Token));
+        Assert.True(cancelStream.Aborted);
+        Assert.Equal(TransportState.Disconnected, cancelTransport.State);
+    }
+
+    private sealed class CancelDuringOpenHandle(CancellationTokenSource cts) : ISerialPortHandle
+    {
+        public bool IsOpen { get; private set; }
+        public bool OpenCalled { get; private set; }
+        public bool CloseCalled { get; private set; }
+        public bool DisposeCalled { get; private set; }
+
+        public void Open()
+        {
+            OpenCalled = true;
+            IsOpen = true;
+            // 模拟阻塞在驱动 Open() 期间用户点击了“取消连接”，Open() 随后才返回。
+            cts.Cancel();
+        }
+
+        public void Close()
+        {
+            CloseCalled = true;
+            IsOpen = false;
+        }
+
+        public int Read(byte[] buffer, int offset, int count) => 0;
+        public void Write(byte[] buffer, int offset, int count) { }
+
+        public void Dispose()
+        {
+            DisposeCalled = true;
+            IsOpen = false;
+        }
+    }
+
+    private sealed class FaultingWriteByteStream(IByteStream inner) : IByteStream
+    {
+        public bool FailWrites { get; set; }
+        public Task OpenAsync(CancellationToken cancellationToken) => inner.OpenAsync(cancellationToken);
+        public Task CloseAsync(CancellationToken cancellationToken) => inner.CloseAsync(cancellationToken);
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)
+        {
+            if (FailWrites) throw new IOException("Simulated USB unplug during write.");
+            return inner.WriteAsync(bytes, cancellationToken);
+        }
+        public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken) => inner.ReadAsync(buffer, cancellationToken);
+        public void Abort() => inner.Abort();
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+    }
+
+    private sealed class ScriptedCalibrationStream(uint deadlineMs, bool emitCalDone, bool coalesceCalDoneWithAck) : IByteStream
+    {
+        private readonly System.Threading.Channels.Channel<byte[]> rx = System.Threading.Channels.Channel.CreateUnbounded<byte[]>();
+        private byte[]? pending;
+        public bool Aborted { get; private set; }
+
+        public Task OpenAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task CloseAsync(CancellationToken cancellationToken) { rx.Writer.TryComplete(); return Task.CompletedTask; }
+
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)
+        {
+            var req = ProtocolFrame.Decode(bytes.Span);
+            var ackBytes = new ProtocolFrame(
+                (byte)ProtocolConstants.FrameType.Ack,
+                req.Sequence,
+                new AckPayload(req.Type, 0, (byte)ProtocolConstants.DeviceMode.Calibrating, 0, BitConverter.GetBytes(deadlineMs)).Encode()).Encode();
+
+            if (!emitCalDone)
+            {
+                rx.Writer.TryWrite(ackBytes);
+                return ValueTask.CompletedTask;
+            }
+
+            var baseline = Enumerable.Repeat((ushort)700, 48).ToArray();
+            var thresholds = Enumerable.Repeat((ushort)20, 48).ToArray();
+            var doneBytes = new ProtocolFrame(
+                (byte)ProtocolConstants.FrameType.CalDone,
+                req.Sequence,
+                new CalDonePayload(CalibrationStatus.Success, CalibrationReason.None, baseline, thresholds, []).Encode()).Encode();
+
+            if (coalesceCalDoneWithAck)
+            {
+                rx.Writer.TryWrite(ackBytes.Concat(doneBytes).ToArray());
+            }
+            else
+            {
+                rx.Writer.TryWrite(ackBytes);
+                rx.Writer.TryWrite(doneBytes);
+            }
+            return ValueTask.CompletedTask;
+        }
+
+        public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            while (pending is null || pending.Length == 0)
+            {
+                if (!await rx.Reader.WaitToReadAsync(cancellationToken)) return 0;
+                rx.Reader.TryRead(out pending);
+            }
+            var count = Math.Min(buffer.Length, pending!.Length);
+            pending.AsMemory(0, count).CopyTo(buffer);
+            pending = pending[count..];
+            return count;
+        }
+
+        public void Abort()
+        {
+            Aborted = true;
+            rx.Writer.TryComplete();
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            rx.Writer.TryComplete();
+            return ValueTask.CompletedTask;
+        }
+    }
 }

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using MaimaiTouchTool.Firmware;
 
@@ -31,28 +32,44 @@ public sealed class McpServer(McpToolHost host)
     /// <summary>处理一条 JSON-RPC 消息；返回 null 表示这是通知，不需要回包。</summary>
     public async Task<JsonObject?> HandleAsync(JsonObject request, CancellationToken cancellationToken)
     {
-        var method = request["method"]?.GetValue<string>();
+        var hasId = request.ContainsKey("id");
         var id = request["id"]?.DeepClone();
+        var method = TryReadString(request["method"]);
+        if (method is null)
+        {
+            return hasId
+                ? new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = id,
+                    ["error"] = new JsonObject { ["code"] = -32600, ["message"] = "invalid request: missing string method" },
+                }
+                : null;
+        }
+
         switch (method)
         {
             case "initialize":
-                return Result(id, new JsonObject
-                {
-                    ["protocolVersion"] = "2024-11-05",
-                    ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
-                    ["serverInfo"] = new JsonObject { ["name"] = "maimai-touch", ["version"] = ToolInfo.Version },
-                });
+                return hasId
+                    ? Result(id, new JsonObject
+                    {
+                        ["protocolVersion"] = "2024-11-05",
+                        ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
+                        ["serverInfo"] = new JsonObject { ["name"] = "maimai-touch", ["version"] = ToolInfo.Version },
+                    })
+                    : null;
             case "notifications/initialized":
                 return null;
             case "ping":
-                return Result(id, new JsonObject());
+                return hasId ? Result(id, new JsonObject()) : null;
             case "tools/list":
-                return Result(id, new JsonObject { ["tools"] = McpToolHost.ToolDefinitions() });
+                return hasId ? Result(id, new JsonObject { ["tools"] = McpToolHost.ToolDefinitions() }) : null;
             case "tools/call":
             {
-                var name = request["params"]?["name"]?.GetValue<string>() ?? string.Empty;
+                var name = TryReadString(request["params"]?["name"]) ?? string.Empty;
                 var arguments = request["params"]?["arguments"] as JsonObject ?? new JsonObject();
                 var (text, isError) = await host.CallAsync(name, arguments, cancellationToken);
+                if (!hasId) return null;
                 return Result(id, new JsonObject
                 {
                     ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
@@ -60,6 +77,7 @@ public sealed class McpServer(McpToolHost host)
                 });
             }
             default:
+                if (!hasId) return null;
                 return new JsonObject
                 {
                     ["jsonrpc"] = "2.0",
@@ -89,6 +107,7 @@ public sealed class McpServer(McpToolHost host)
             try { response = await HandleAsync(request, cancellationToken); }
             catch (Exception ex)
             {
+                if (!request.ContainsKey("id")) continue;
                 response = new JsonObject
                 {
                     ["jsonrpc"] = "2.0",
@@ -98,6 +117,14 @@ public sealed class McpServer(McpToolHost host)
             }
             if (response is not null) await writeLine(response);
         }
+    }
+
+    private static string? TryReadString(JsonNode? node)
+    {
+        if (node is not JsonValue val) return null;
+        if (val.TryGetValue<string>(out var str)) return str;
+        if (val.TryGetValue<JsonElement>(out var elem) && elem.ValueKind == JsonValueKind.String) return elem.GetString();
+        return null;
     }
 
     private static JsonObject Result(JsonNode? id, JsonObject result) =>

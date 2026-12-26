@@ -121,7 +121,7 @@ public sealed class McpToolHost
 
     private async Task<string> ConnectAsync(JsonObject args, CancellationToken cancellationToken)
     {
-        var port = args["port"]?.GetValue<string>();
+        var port = OptionalString(args, "port");
         if (string.IsNullOrWhiteSpace(port)) throw new InvalidOperationException("port is required");
         return await Session.ConnectAsync(port.Trim(), cancellationToken);
     }
@@ -134,7 +134,7 @@ public sealed class McpToolHost
 
     private string SetBoard(JsonObject args)
     {
-        var board = args["board"]?.GetValue<int>() ?? throw new InvalidOperationException("board required (1-4)");
+        var board = RequiredInt(args, "board", "board required (1-4)");
         if (board is < 1 or > 4) throw new InvalidOperationException("board must be 1-4");
         var edit = new BoardEdit(
             Optional(args, "baseThreshold", 1, 255, (byte)0),
@@ -149,8 +149,8 @@ public sealed class McpToolHost
 
     private string SetElectrode(JsonObject args)
     {
-        var key = args["key"]?.GetValue<string>() ?? throw new InvalidOperationException("key required");
-        var offset = args["offset"]?.GetValue<int>() ?? throw new InvalidOperationException("offset required");
+        var key = RequiredString(args, "key", "key required");
+        var offset = RequiredInt(args, "offset", "offset required");
         var index = KeyIndex(key);
         Session.StageElectrode(index, Math.Clamp(offset, -127, 127));
         return $"electrode {key} staged: offset={Session.StagedConfig.ElectrodeOffsets[index]}";
@@ -158,12 +158,12 @@ public sealed class McpToolHost
 
     private string SetMapping(JsonObject args)
     {
-        var key = args["key"]?.GetValue<string>() ?? throw new InvalidOperationException("key required");
-        var board = args["board"]?.GetValue<int>() ?? throw new InvalidOperationException("board required (1-4)");
-        var channel = args["channel"]?.GetValue<int>() ?? throw new InvalidOperationException("channel required (0-11)");
+        var key = RequiredString(args, "key", "key required");
+        var board = RequiredInt(args, "board", "board required (1-4)");
+        var channel = RequiredInt(args, "channel", "channel required (0-11)");
         if (board is < 1 or > 4) throw new InvalidOperationException("board must be 1-4");
         if (channel is < 0 or > 11) throw new InvalidOperationException("channel must be 0-11");
-        var swap = args["swap"]?.GetValue<bool>() ?? false;
+        var swap = OptionalBool(args, "swap") ?? false;
         var index = KeyIndex(key);
         Session.StageMapping(index, board - 1, channel, swap);
         return $"mapping {key} staged: board={board} channel={channel}";
@@ -171,11 +171,12 @@ public sealed class McpToolHost
 
     private async Task<string> ReadTelemetryAsync(JsonObject args, CancellationToken cancellationToken)
     {
-        var durationMs = args.ContainsKey("durationMs") ? args["durationMs"]!.GetValue<int>() : 1000;
+        var durationMs = OptionalInt(args, "durationMs") ?? 1000;
         // 聚焦通道二选一：给键名，或给板号+通道号。两者都给时键名优先（键才是有意义的标识）。
-        int? keyIndex = args.ContainsKey("key") ? KeyIndex(args["key"]!.GetValue<string>()) : null;
-        int? board = args.ContainsKey("board") ? args["board"]!.GetValue<int>() : null;
-        int? channel = args.ContainsKey("channel") ? args["channel"]!.GetValue<int>() : null;
+        var key = OptionalString(args, "key");
+        int? keyIndex = key is not null ? KeyIndex(key) : null;
+        int? board = OptionalInt(args, "board");
+        int? channel = OptionalInt(args, "channel");
         if (board is < 1 or > 4) throw new InvalidOperationException("board must be 1-4");
         if (channel is < 0 or > 11) throw new InvalidOperationException("channel must be 0-11");
         if (channel is not null && board is null) throw new InvalidOperationException("channel needs board too (or pass key instead)");
@@ -215,18 +216,77 @@ public sealed class McpToolHost
     };
 
     /// <summary>
-    /// 读一个可选整型参数并夹到协议范围内；未提供返回 null（表示「保持原值」）。
+    /// 读一个可选整型参数并夹到协议范围内；未提供或显式为 JSON null 时返回 null（表示「保持原值」）。
     /// 注意别写成三元表达式再装进 object：<c>cond ? (sbyte)raw : raw</c> 会被提升成 int，
     /// 之后再 <c>(T)boxed</c> 拆箱就抛 InvalidCastException。
     /// </summary>
     private static T? Optional<T>(JsonObject args, string name, int min, int max, T typeHint) where T : struct
     {
         _ = typeHint; // 仅用于推断 T；实际值不参与计算
-        if (!args.ContainsKey(name)) return null;
-        var raw = Math.Clamp(args[name]!.GetValue<int>(), min, max);
+        if (args[name] is not { } node) return null;
+        var raw = Math.Clamp(ReadIntNode(node, name), min, max);
         if (typeof(T) == typeof(byte)) return (T)(object)Convert.ToByte(raw);
         if (typeof(T) == typeof(sbyte)) return (T)(object)Convert.ToSByte(raw);
         throw new NotSupportedException($"unsupported optional type {typeof(T).Name}");
+    }
+
+    private static string RequiredString(JsonObject args, string name, string missingMessage)
+    {
+        if (args[name] is not { } node) throw new InvalidOperationException(missingMessage);
+        return ReadStringNode(node, name);
+    }
+
+    private static string? OptionalString(JsonObject args, string name) =>
+        args[name] is { } node ? ReadStringNode(node, name) : null;
+
+    private static int RequiredInt(JsonObject args, string name, string missingMessage)
+    {
+        if (args[name] is not { } node) throw new InvalidOperationException(missingMessage);
+        return ReadIntNode(node, name);
+    }
+
+    private static int? OptionalInt(JsonObject args, string name) =>
+        args[name] is { } node ? ReadIntNode(node, name) : null;
+
+    private static bool? OptionalBool(JsonObject args, string name) =>
+        args[name] is { } node ? ReadBoolNode(node, name) : null;
+
+    private static string ReadStringNode(JsonNode node, string name)
+    {
+        if (node is JsonValue val)
+        {
+            if (val.TryGetValue<string>(out var str) && str is not null) return str;
+            if (val.TryGetValue<JsonElement>(out var elem) && elem.ValueKind == JsonValueKind.String && elem.GetString() is { } elemStr)
+                return elemStr;
+        }
+        throw new InvalidOperationException($"{name} must be a string");
+    }
+
+    private static int ReadIntNode(JsonNode node, string name)
+    {
+        if (node is JsonValue val)
+        {
+            if (val.TryGetValue<int>(out var intVal)) return intVal;
+            if (val.TryGetValue<long>(out var longVal) && longVal is >= int.MinValue and <= int.MaxValue) return (int)longVal;
+            if (val.TryGetValue<short>(out var shortVal)) return shortVal;
+            if (val.TryGetValue<sbyte>(out var sbyteVal)) return sbyteVal;
+            if (val.TryGetValue<byte>(out var byteVal)) return byteVal;
+            if (val.TryGetValue<ushort>(out var ushortVal)) return ushortVal;
+            if (val.TryGetValue<JsonElement>(out var elem) && elem.ValueKind == JsonValueKind.Number && elem.TryGetInt32(out var elemInt))
+                return elemInt;
+        }
+        throw new InvalidOperationException($"{name} must be an integer");
+    }
+
+    private static bool ReadBoolNode(JsonNode node, string name)
+    {
+        if (node is JsonValue val)
+        {
+            if (val.TryGetValue<bool>(out var boolVal)) return boolVal;
+            if (val.TryGetValue<JsonElement>(out var elem) && elem.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                return elem.GetBoolean();
+        }
+        throw new InvalidOperationException($"{name} must be a boolean");
     }
 
     private static JsonObject Tool(string name, string description, params (string Name, (string Type, string Description) Spec, bool Required)[] parameters)

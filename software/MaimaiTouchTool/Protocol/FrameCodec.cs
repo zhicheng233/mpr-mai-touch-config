@@ -1,4 +1,7 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+
+[assembly: InternalsVisibleTo("MaimaiTouchTool.Tests")]
 
 namespace MaimaiTouchTool.Protocol;
 
@@ -34,27 +37,77 @@ public readonly record struct ProtocolFrame(byte Type, ushort Sequence, byte[] P
 public sealed class FrameParser
 {
     private readonly List<byte> buffer = new();
-    private DateTimeOffset? started;
+    private DateTimeOffset? lastByteAt;
     public TimeSpan InterByteTimeout { get; init; } = TimeSpan.FromMilliseconds(250);
 
     public IEnumerable<ProtocolFrame> Push(ReadOnlyMemory<byte> bytes, DateTimeOffset now)
     {
-        var frames = new List<ProtocolFrame>();
-        if (started is { } start && now - start > InterByteTimeout) { buffer.Clear(); started = null; }
-        foreach (var value in bytes.ToArray())
+        if (lastByteAt is { } last && now - last > InterByteTimeout)
         {
-            if (buffer.Count == 0) { if (value == ProtocolConstants.Sync0) { buffer.Add(value); started = now; } continue; }
-            if (buffer.Count == 1 && value != ProtocolConstants.Sync1) { buffer.Clear(); started = value == ProtocolConstants.Sync0 ? now : null; if (value == ProtocolConstants.Sync0) buffer.Add(value); continue; }
-            buffer.Add(value);
-            if (buffer.Count < ProtocolConstants.HeaderLength) continue;
-            var length = buffer[6] | (buffer[7] << 8);
-            if (length > ProtocolConstants.MaxPayload) { buffer.RemoveAt(0); started = buffer.Count > 0 ? now : null; continue; }
-            var total = ProtocolConstants.HeaderLength + length + ProtocolConstants.CrcLength;
-            if (buffer.Count < total) continue;
-            var candidate = buffer.ToArray(); buffer.Clear(); started = null;
-            try { frames.Add(ProtocolFrame.Decode(candidate)); }
-            catch (FormatException) { for (var index = 1; index < candidate.Length; index++) if (candidate[index] == ProtocolConstants.Sync0) { buffer.AddRange(candidate[index..]); started = now; break; } }
+            buffer.Clear();
+            lastByteAt = null;
         }
-        foreach (var frame in frames) yield return frame;
+        if (bytes.IsEmpty) return [];
+
+        var frames = new List<ProtocolFrame>();
+        foreach (var value in bytes.Span)
+        {
+            FeedByte(value, frames);
+        }
+        lastByteAt = buffer.Count > 0 ? now : null;
+        return frames;
+    }
+
+    private void FeedByte(byte value, List<ProtocolFrame> frames)
+    {
+        if (buffer.Count == 0)
+        {
+            if (value == ProtocolConstants.Sync0) buffer.Add(value);
+            return;
+        }
+        if (buffer.Count == 1)
+        {
+            if (value == ProtocolConstants.Sync1) buffer.Add(value);
+            else if (value != ProtocolConstants.Sync0) buffer.Clear();
+            return;
+        }
+
+        buffer.Add(value);
+        if (buffer.Count == 3 && (value >> 4) != (ProtocolConstants.Version >> 4))
+        {
+            ReplaySuffix(frames);
+            return;
+        }
+        if (buffer.Count < ProtocolConstants.HeaderLength) return;
+
+        var length = buffer[6] | (buffer[7] << 8);
+        if (length > ProtocolConstants.MaxPayload)
+        {
+            ReplaySuffix(frames);
+            return;
+        }
+
+        var total = ProtocolConstants.HeaderLength + length + ProtocolConstants.CrcLength;
+        if (buffer.Count < total) return;
+
+        var candidate = buffer.ToArray();
+        buffer.Clear();
+        try
+        {
+            frames.Add(ProtocolFrame.Decode(candidate));
+        }
+        catch (FormatException)
+        {
+            for (var index = 1; index < candidate.Length; index++)
+                FeedByte(candidate[index], frames);
+        }
+    }
+
+    private void ReplaySuffix(List<ProtocolFrame> frames)
+    {
+        var candidate = buffer.ToArray();
+        buffer.Clear();
+        for (var index = 1; index < candidate.Length; index++)
+            FeedByte(candidate[index], frames);
     }
 }

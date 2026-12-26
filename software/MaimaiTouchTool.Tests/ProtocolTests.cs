@@ -37,6 +37,76 @@ public sealed class ProtocolTests
     }
 
     [Fact]
+    public void ParserRefreshesInterByteTimeoutPerNonEmptyChunkAndExpiresStalePartial()
+    {
+        var frame = new ProtocolFrame((byte)ProtocolConstants.FrameType.SetConfig, 99, ConfigBlob.Defaults().Encode());
+        var encoded = frame.Encode();
+        var parser = new FrameParser { InterByteTimeout = TimeSpan.FromMilliseconds(250) };
+        var t0 = DateTimeOffset.UnixEpoch;
+
+        // 4 个分片总耗时 540ms > 250ms，但相邻非空分片间隔均为 180ms <= 250ms，必须完整解码而非误判超时。
+        Assert.Empty(parser.Push(encoded.AsMemory(0, 20), t0));
+        Assert.Empty(parser.Push(encoded.AsMemory(20, 30), t0.AddMilliseconds(180)));
+        Assert.Empty(parser.Push(encoded.AsMemory(50, 30), t0.AddMilliseconds(360)));
+        var completed = Assert.Single(parser.Push(encoded.AsMemory(80), t0.AddMilliseconds(540)));
+        Assert.Equal(frame.Sequence, completed.Sequence);
+        Assert.Equal(frame.Payload, completed.Payload);
+
+        // 空分片不能刷新 lastByteAt：t+150ms 推空分片后，t+260ms（距上次真实字节已过 260ms > 250ms）必须丢弃残帧并正常解析新帧。
+        var quick = new ProtocolFrame((byte)ProtocolConstants.FrameType.Version, 12, []);
+        var quickBytes = quick.Encode();
+        var t1 = t0.AddSeconds(10);
+        Assert.Empty(parser.Push(quickBytes.AsMemory(0, 4), t1));
+        Assert.Empty(parser.Push(ReadOnlyMemory<byte>.Empty, t1.AddMilliseconds(150)));
+        var recovered = Assert.Single(parser.Push(quickBytes, t1.AddMilliseconds(260)));
+        Assert.Equal((ushort)12, recovered.Sequence);
+    }
+
+    [Fact]
+    public void ParserResyncsAndEmitsEmbeddedValidFramesAfterHeaderOrCrcFailures()
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        // 1) 版本号非法的前缀（0xAA 0x55 后紧跟真实帧的 0xAA 0x55 ...），无需额外尾随字节即可立即恢复出完整有效帧。
+        var parser1 = new FrameParser();
+        var validVersion = new ProtocolFrame((byte)ProtocolConstants.FrameType.Version, 7, []).Encode();
+        var badVersionPrefix = new byte[] { 0xAA, 0x55 }.Concat(validVersion).ToArray();
+        var fromBadVersion = Assert.Single(parser1.Push(badVersionPrefix, now));
+        Assert.Equal((byte)ProtocolConstants.FrameType.Version, fromBadVersion.Type);
+        Assert.Equal((ushort)7, fromBadVersion.Sequence);
+
+        // 2) length > MaxPayload（字节 [4..7] 恰好是内嵌真实帧的起始 4 字节 0xAA 0x55 0x12 0x01）：回放后缀不能丢弃内嵌同步头。
+        var parser2 = new FrameParser();
+        // 前 8 字节：AA 55 12 01 + [AA 55 12 01] -> 外层 length = 0x0112 = 274 > 256
+        var oversizedWithEmbedded = new byte[] { 0xAA, 0x55, ProtocolConstants.Version, 0x01 }
+            .Concat(validVersion)
+            .ToArray();
+        var fromOversized = Assert.Single(parser2.Push(oversizedWithEmbedded, now));
+        Assert.Equal((ushort)7, fromOversized.Sequence);
+
+        // 3) 截断候选帧（合法主版本 + length=20 -> total=30）后紧跟完整 14B ACK 帧与 9B 传统游戏帧 "(0123456)"：
+        // 外层在第 30 字节触发 CRC FormatException 时，回放必须直接吐出内嵌完整 ACK，且不被后续 '(' 破坏。
+        var parser3 = new FrameParser();
+        var truncatedPrefix = new byte[] { 0xAA, 0x55, ProtocolConstants.Version, 0x10, 0x01, 0x00, 20, 0, 1, 2, 3, 4, 5, 6 };
+        var validAck = new ProtocolFrame((byte)ProtocolConstants.FrameType.Ack, 42, new AckPayload(0x01, 0, 1, 0, []).Encode()).Encode();
+        var legacyGameBytes = "(0123456)"u8.ToArray();
+        var mixedStream = truncatedPrefix.Concat(validAck).Concat(legacyGameBytes).ToArray();
+        var fromCorrupt = Assert.Single(parser3.Push(mixedStream, now));
+        Assert.Equal((byte)ProtocolConstants.FrameType.Ack, fromCorrupt.Type);
+        Assert.Equal((ushort)42, fromCorrupt.Sequence);
+
+        // 4) 单个失败的大候选帧内嵌连续两帧完整有效帧，且无任何后续字节到达：两帧都应在同一次回放中完整产出。
+        var parser4 = new FrameParser();
+        var truncatedLarge = new byte[] { 0xAA, 0x55, ProtocolConstants.Version, 0x11, 0x09, 0x00, 20, 0, 9, 9 }; // 期望 total=30，实际只发了 10B
+        var f1 = new ProtocolFrame((byte)ProtocolConstants.FrameType.Version, 101, []).Encode(); // 10B
+        var f2 = new ProtocolFrame((byte)ProtocolConstants.FrameType.EnterConfig, 102, []).Encode(); // 10B -> 合计正好 30B
+        var twoFrames = parser4.Push(truncatedLarge.Concat(f1).Concat(f2).ToArray(), now).ToArray();
+        Assert.Equal(2, twoFrames.Length);
+        Assert.Equal((ushort)101, twoFrames[0].Sequence);
+        Assert.Equal((ushort)102, twoFrames[1].Sequence);
+    }
+
+    [Fact]
     public void ConfigBlobIsExactly99BytesAndRoundTrips()
     {
         var config = ConfigBlob.Defaults();

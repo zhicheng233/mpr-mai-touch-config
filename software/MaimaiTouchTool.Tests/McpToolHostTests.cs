@@ -464,4 +464,124 @@ public sealed class McpToolHostTests
 
         Assert.Equal(-32601, response!["error"]!["code"]!.GetValue<int>());
     }
+
+    [Fact]
+    public async Task ExplicitJsonNullOptionalArgumentsDoNotThrowAndPreserveDefaults()
+    {
+        var (host, session) = NewHost();
+        var beforeBoard = session.StagedConfig.Boards[0];
+
+        var setBoardJson = (JsonObject)JsonNode.Parse("""
+            {
+              "board": 1,
+              "baseThreshold": null,
+              "sensOffset": null,
+              "touchDebounce": null,
+              "releaseDebounce": null,
+              "sfi": null,
+              "esi": null
+            }
+            """)!;
+        var (_, setBoardErr) = await host.CallAsync("set_board", setBoardJson, CancellationToken.None);
+        Assert.False(setBoardErr);
+        Assert.Equal(beforeBoard, session.StagedConfig.Boards[0]);
+
+        var telemetryJson = (JsonObject)JsonNode.Parse("""
+            {
+              "durationMs": null,
+              "key": null,
+              "board": null,
+              "channel": null
+            }
+            """)!;
+        var (telemetryText, telemetryErr) = await host.CallAsync("read_telemetry", telemetryJson, CancellationToken.None);
+        Assert.False(telemetryErr);
+        Assert.Equal("telemetry 1000", telemetryText);
+        Assert.Null(session.LastTelemetry.KeyIndex);
+        Assert.Null(session.LastTelemetry.Board);
+        Assert.Null(session.LastTelemetry.Channel);
+
+        var free = Enumerable.Range(0, KeyMapping.ChannelCount)
+            .Select(i => KeyMapping.Pack(i / KeyMapping.PortCount, i % KeyMapping.PortCount))
+            .First(p => !KeyMapping.Default.Contains(p));
+        var mappingJson = (JsonObject)JsonNode.Parse($$"""
+            {
+              "key": "C1",
+              "board": {{KeyMapping.BoardOf(free) + 1}},
+              "channel": {{KeyMapping.ChannelOf(free)}},
+              "swap": null
+            }
+            """)!;
+        var (_, mappingErr) = await host.CallAsync("set_mapping", mappingJson, CancellationToken.None);
+        Assert.False(mappingErr);
+        Assert.Equal(free, session.StagedConfig.Mapping[16]);
+    }
+
+    [Fact]
+    public async Task InvalidJsonArgumentTypesReturnCleanToolErrors()
+    {
+        var (host, _) = NewHost();
+
+        var (nullPortText, nullPortErr) = await host.CallAsync(
+            "connect", (JsonObject)JsonNode.Parse("""{"port": null}""")!, CancellationToken.None);
+        Assert.True(nullPortErr);
+        Assert.Contains("port is required", nullPortText);
+
+        var (badBoardText, badBoardErr) = await host.CallAsync(
+            "set_board", (JsonObject)JsonNode.Parse("""{"board": "two"}""")!, CancellationToken.None);
+        Assert.True(badBoardErr);
+        Assert.Contains("board must be an integer", badBoardText);
+
+        var (badOptText, badOptErr) = await host.CallAsync(
+            "set_board", (JsonObject)JsonNode.Parse("""{"board": 1, "sensOffset": "high"}""")!, CancellationToken.None);
+        Assert.True(badOptErr);
+        Assert.Contains("sensOffset must be an integer", badOptText);
+
+        var (badKeyText, badKeyErr) = await host.CallAsync(
+            "read_telemetry", (JsonObject)JsonNode.Parse("""{"key": 123}""")!, CancellationToken.None);
+        Assert.True(badKeyErr);
+        Assert.Contains("key must be a string", badKeyText);
+
+        var (badSwapText, badSwapErr) = await host.CallAsync(
+            "set_mapping", (JsonObject)JsonNode.Parse("""{"key": "A1", "board": 1, "channel": 0, "swap": "yes"}""")!, CancellationToken.None);
+        Assert.True(badSwapErr);
+        Assert.Contains("swap must be a boolean", badSwapText);
+    }
+
+    [Theory]
+    [InlineData("notifications/cancelled")]
+    [InlineData("notifications/roots/list_changed")]
+    [InlineData("$/cancelRequest")]
+    public async Task AnyNotificationWithoutIdGetsNoJsonRpcResponse(string method)
+    {
+        var (host, _) = NewHost();
+        var server = new McpServer(host);
+
+        var notification = (JsonObject)JsonNode.Parse($$"""
+            {
+              "jsonrpc": "2.0",
+              "method": "{{method}}",
+              "params": { "requestId": 1 }
+            }
+            """)!;
+        var response = await server.HandleAsync(notification, CancellationToken.None);
+        Assert.Null(response);
+
+        // ServeAsync 按行处理时，通知不产出任何输出，随后的带 id 请求正常回包。
+        var lines = new Queue<string?>([
+            notification.ToJsonString(),
+            """{"jsonrpc":"2.0","id":42,"method":"ping"}""",
+            null,
+        ]);
+        var written = new List<JsonObject>();
+        await server.ServeAsync(() => Task.FromResult(lines.Dequeue()), msg => { written.Add(msg); return Task.CompletedTask; }, CancellationToken.None);
+        var single = Assert.Single(written);
+        Assert.Equal(42, single["id"]!.GetValue<int>());
+
+        // 显式携带 "id": null 的未知方法属于请求而非通知，仍应返回 -32601。
+        var explicitNullId = (JsonObject)JsonNode.Parse("""{"jsonrpc":"2.0","id":null,"method":"tools/nope"}""")!;
+        var errorResponse = await server.HandleAsync(explicitNullId, CancellationToken.None);
+        Assert.NotNull(errorResponse);
+        Assert.Equal(-32601, errorResponse!["error"]!["code"]!.GetValue<int>());
+    }
 }

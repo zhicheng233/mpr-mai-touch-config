@@ -2,6 +2,9 @@ using System.Diagnostics;
 using System.IO.Ports;
 using System.Runtime.Versioning;
 using System.Text;
+using Avalonia;
+using Avalonia.Threading;
+using MaimaiTouchTool.Transport;
 using Microsoft.Win32;
 
 namespace MaimaiTouchTool.Firmware;
@@ -29,8 +32,8 @@ public sealed class FirmwareFlasher
 {
     private const string BossacRelativePath = @"packages\tool-bossac\bossac.exe";
     private const ushort SeeedVid = 0x2886;
-    private const ushort BootloaderPid = 0x002F;
-    private const ushort ApplicationPid = 0x802F;
+    internal const ushort BootloaderPid = 0x002F;
+    internal const ushort ApplicationPid = 0x802F;
 
     /// <summary>每行日志都会回调；界面把它塞进日志面板。</summary>
     public Action<string>? OnLog { get; init; }
@@ -41,6 +44,9 @@ public sealed class FirmwareFlasher
     /// <summary>单次 touch 之后等 bootloader 出现的时间。实测 bootloader 约 1 秒内枚举出来。</summary>
     public TimeSpan BootloaderTimeout { get; init; } = TimeSpan.FromSeconds(2);
 
+    /// <summary>bossac 子进程最长允许运行时间；超时后杀掉整个进程树防止占死串口。</summary>
+    public TimeSpan BossacTimeout { get; init; } = TimeSpan.FromSeconds(60);
+
     /// <summary>最多试几次 1200bps 复位。</summary>
     public int TouchAttempts { get; init; } = 4;
 
@@ -49,6 +55,13 @@ public sealed class FirmwareFlasher
     /// 太短的话固件根本看不到这次"魔法"波特率，表现就是"偶尔刷不动"。
     /// </summary>
     public int TouchHoldMs { get; init; } = 500;
+
+    internal Func<string?>? BossacFinder { get; init; }
+    internal Func<ushort, string?>? PortByPidFinder { get; init; }
+    internal Func<string, CancellationToken, Task>? Touch1200Runner { get; init; }
+    internal Func<string, ISerialPortHandle>? TouchPortFactory { get; init; }
+    internal Func<string, IReadOnlyList<string>, TimeSpan, Action<string>?, CancellationToken, Task<(int ExitCode, string Output)>>? ProcessRunner { get; init; }
+    internal Func<string>? PortsDescriber { get; init; }
 
     /// <summary>
     /// 找 bossac.exe：
@@ -122,22 +135,41 @@ public sealed class FirmwareFlasher
     public async Task<FlashOutcome> FlashAsync(string applicationPort, string binaryPath, CancellationToken cancellationToken)
     {
         var log = new StringBuilder();
+        var logGate = new object();
         void Say(string line)
         {
-            log.AppendLine(line);
-            OnLog?.Invoke(line);
+            lock (logGate)
+            {
+                log.AppendLine(line);
+            }
+            if (OnLog is { } handler)
+            {
+                if (Application.Current is not null && !Dispatcher.UIThread.CheckAccess())
+                    Dispatcher.UIThread.Post(() => handler(line));
+                else
+                    lock (logGate) handler(line);
+            }
+        }
+        string SnapshotLog()
+        {
+            lock (logGate) return log.ToString();
         }
 
         if (!File.Exists(binaryPath))
-            return new FlashOutcome(false, $"firmware binary not found: {binaryPath}", log.ToString());
+            return new FlashOutcome(false, $"firmware binary not found: {binaryPath}", SnapshotLog());
 
-        var bossac = FindBossac();
+        var bossac = (BossacFinder ?? FindBossac)();
         if (bossac is null)
-            return new FlashOutcome(false, "bossac not found; please ensure Firmware/bossac.exe exists or install PlatformIO", log.ToString());
+            return new FlashOutcome(false, "bossac not found; please ensure Firmware/bossac.exe exists or install PlatformIO", SnapshotLog());
+
+        var findPort = PortByPidFinder ?? FindPortByPidSafe;
+        var touch1200 = Touch1200Runner ?? Touch1200Async;
+        var runProcess = ProcessRunner ?? RunAsync;
+        var describePorts = PortsDescriber ?? Describe;
 
         Say($"binary : {binaryPath} ({new FileInfo(binaryPath).Length} bytes)");
         Say($"bossac : {bossac}");
-        Say($"ports now: {Describe()}");
+        Say($"ports now: {describePorts()}");
 
         // ---- 1+2. 1200bps touch，等 bootloader ----
         // Arduino SAMD 的自动复位本来就要撞运气（AGENTS.md 里也记着 pio upload 成功率约一半），
@@ -149,7 +181,7 @@ public sealed class FirmwareFlasher
             cancellationToken.ThrowIfCancellationRequested();
 
             // 板子可能上一轮已经进去了，先看一眼省一次多余复位
-            bootPort = FindPortByPid(BootloaderPid);
+            bootPort = await Task.Run(() => findPort(BootloaderPid), cancellationToken);
             if (bootPort is not null)
             {
                 Say($"bootloader already present on {bootPort}");
@@ -161,7 +193,11 @@ public sealed class FirmwareFlasher
                 Say(attempt == 1
                     ? $"resetting {applicationPort} at 1200 baud (hold {TouchHoldMs} ms)..."
                     : $"no bootloader yet; resetting again (attempt {attempt}/{TouchAttempts})...");
-                Touch1200(applicationPort, cancellationToken);
+                await touch1200(applicationPort, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -169,57 +205,70 @@ public sealed class FirmwareFlasher
                 Say($"1200bps touch failed ({ex.Message})");
             }
 
-            bootPort = await WaitForPortAsync(BootloaderPid, BootloaderTimeout, cancellationToken);
+            bootPort = await WaitForPortAsync(BootloaderPid, BootloaderTimeout, findPort, cancellationToken);
         }
         if (bootPort is null)
         {
             Say("bootloader port did not appear");
             return new FlashOutcome(false,
-                "board did not enter the bootloader. Double-click RST and try again.", log.ToString());
+                "board did not enter the bootloader. Double-click RST and try again.", SnapshotLog());
         }
         Say($"bootloader on {bootPort}");
 
         // ---- 3. bossac ----
-        var arguments = $"--port={bootPort} -U true -e -w -v -R \"{binaryPath}\"";
-        Say($"bossac {arguments}");
+        string[] bossacArgs = [$"--port={bootPort}", "-U", "true", "-e", "-w", "-v", "-R", binaryPath];
+        Say($"bossac --port={bootPort} -U true -e -w -v -R \"{binaryPath}\"");
 
-        var result = await RunAsync(bossac, arguments, cancellationToken);
-        foreach (var line in result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-            Say("  " + line.TrimEnd());
+        (int ExitCode, string Output) result;
+        try
+        {
+            result = await runProcess(bossac, bossacArgs, BossacTimeout, line => Say("  " + line), cancellationToken);
+        }
+        catch (TimeoutException)
+        {
+            var message = $"bossac timed out after {BossacTimeout.TotalSeconds:0.#}s";
+            Say(message);
+            return new FlashOutcome(false, message, SnapshotLog());
+        }
 
         if (result.ExitCode != 0)
-            return new FlashOutcome(false, $"bossac failed with exit code {result.ExitCode}", log.ToString());
+            return new FlashOutcome(false, $"bossac failed with exit code {result.ExitCode}", SnapshotLog());
 
         // bossac 的 -v 校验失败时退出码仍可能是 0，所以还要看输出
         if (!result.Output.Contains("Verify successful", StringComparison.OrdinalIgnoreCase))
-            return new FlashOutcome(false, "bossac did not report a successful verify", log.ToString());
+            return new FlashOutcome(false, "bossac did not report a successful verify", SnapshotLog());
 
         Say("verify ok, CPU reset");
 
         // ---- 4. 等应用口回来 ----
         // 用 PID 而不是端口号：刷完后很可能复用刷写前的同一个 COM 号。
-        var appPort = await WaitForPortAsync(ApplicationPid, PortTimeout, cancellationToken);
+        var appPort = await WaitForPortAsync(ApplicationPid, PortTimeout, findPort, cancellationToken);
         Say(appPort is null
             ? "application port did not come back yet (it may take a second)"
             : $"application port back on {appPort}");
 
         return new FlashOutcome(true,
             appPort is null ? "flashed and verified" : $"flashed and verified; device is on {appPort}",
-            log.ToString(), appPort);
+            SnapshotLog(), appPort);
     }
 
-    private static async Task<string?> WaitForPortAsync(ushort pid, TimeSpan timeout, CancellationToken cancellationToken)
+    private static async Task<string?> WaitForPortAsync(ushort pid, TimeSpan timeout, Func<ushort, string?> findPort, CancellationToken cancellationToken)
     {
         var deadline = DateTime.UtcNow + timeout;
         while (DateTime.UtcNow < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var port = FindPortByPid(pid);
+            var port = await Task.Run(() => findPort(pid), cancellationToken).ConfigureAwait(false);
             if (port is not null) return port;
-            await Task.Delay(250, cancellationToken);
+            var remainingMs = (int)Math.Ceiling((deadline - DateTime.UtcNow).TotalMilliseconds);
+            if (remainingMs <= 0) break;
+            await Task.Delay(Math.Min(250, remainingMs), cancellationToken);
         }
         return null;
     }
+
+    private static string? FindPortByPidSafe(ushort pid) =>
+        OperatingSystem.IsWindows() ? FindPortByPid(pid) : null;
 
     /// <summary>
     /// 查 Seeed VID 下某个 PID 对应的 COM 口。
@@ -286,44 +335,131 @@ public sealed class FirmwareFlasher
     ///     cancelReset();
     /// </code>
     /// 也就是说 DTR 拉高会**取消**已经排上的复位。之前把 DtrEnable 设成 true，
-    /// 表现就是\"偶尔刷得动、多数时候刷不动\"——实际上由 DTR 的最终状态决定。
+    /// 表现就是"偶尔刷得动、多数时候刷不动"——实际上由 DTR 的最终状态决定。
+    /// 串口开关与 500 ms 保持均放到线程池异步等待，避免阻塞 UI 线程。
     /// </summary>
-    private void Touch1200(string port, CancellationToken cancellationToken)
+    internal async Task Touch1200Async(string port, CancellationToken cancellationToken)
     {
-        using var touch = new SerialPort(port, 1200)
+        var factory = TouchPortFactory;
+        await Task.Run(async () =>
         {
-            DtrEnable = false,
-            RtsEnable = false,
-            ReadTimeout = 500,
-            WriteTimeout = 1000,
-        };
-        touch.Open();
-        cancellationToken.WaitHandle.WaitOne(TouchHoldMs);
-        touch.Close();
+            if (factory is not null)
+            {
+                using var handle = factory(port);
+                handle.Open();
+                try
+                {
+                    await Task.Delay(TouchHoldMs, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    try { handle.Close(); } catch { }
+                }
+                return;
+            }
+
+            using var touch = new SerialPort(port, 1200)
+            {
+                DtrEnable = false,
+                RtsEnable = false,
+                ReadTimeout = 500,
+                WriteTimeout = 1000,
+            };
+            touch.Open();
+            try
+            {
+                await Task.Delay(TouchHoldMs, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                try { touch.Close(); } catch { }
+            }
+        }, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task<(int ExitCode, string Output)> RunAsync(string exe, string arguments, CancellationToken cancellationToken)
+    internal static async Task<(int ExitCode, string Output)> RunAsync(
+        string exe,
+        IReadOnlyList<string> argumentList,
+        TimeSpan timeout,
+        Action<string>? onOutputLine,
+        CancellationToken cancellationToken)
     {
-        var info = new ProcessStartInfo(exe, arguments)
+        var info = new ProcessStartInfo(exe)
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        foreach (var arg in argumentList)
+            info.ArgumentList.Add(arg);
 
         using var process = new Process { StartInfo = info };
         var output = new StringBuilder();
-        process.OutputDataReceived += (_, e) => { if (e.Data is not null) output.AppendLine(e.Data); };
-        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) output.AppendLine(e.Data); };
+        var outputGate = new object();
+
+        void AppendOutput(string? data)
+        {
+            if (data is null) return;
+            var line = data.TrimEnd('\r');
+            lock (outputGate)
+            {
+                output.AppendLine(line);
+            }
+            if (line.Length > 0)
+                onOutputLine?.Invoke(line);
+        }
+
+        process.OutputDataReceived += (_, e) => AppendOutput(e.Data);
+        process.ErrorDataReceived += (_, e) => AppendOutput(e.Data);
 
         process.Start();
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
-        await process.WaitForExitAsync(cancellationToken);
-        // WaitForExitAsync 可能在两个异步读取器排空之前就返回，
-        // 不等一下会漏掉最后几行（比如 "Verify successful"）。
-        process.WaitForExit();
-        return (process.ExitCode, output.ToString());
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
+        try
+        {
+            await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            // WaitForExitAsync 可能在两个异步读取器排空之前就返回，
+            // 不等一下会漏掉最后几行（比如 "Verify successful"）。
+            process.WaitForExit();
+        }
+        catch (OperationCanceledException)
+        {
+            TryKillProcessTree(process);
+            try
+            {
+                using var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await process.WaitForExitAsync(drainCts.Token).ConfigureAwait(false);
+            }
+            catch { }
+
+            if (cancellationToken.IsCancellationRequested)
+                throw new OperationCanceledException(cancellationToken);
+
+            throw new TimeoutException($"Process timed out after {timeout.TotalSeconds:0.#}s.");
+        }
+
+        string captured;
+        lock (outputGate)
+        {
+            captured = output.ToString();
+        }
+        return (process.ExitCode, captured);
+    }
+
+    private static void TryKillProcessTree(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+        }
+        catch
+        {
+            // 进程可能恰好在判断后退出。
+        }
     }
 }

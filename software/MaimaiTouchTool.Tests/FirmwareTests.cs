@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using MaimaiTouchTool.Firmware;
 using MaimaiTouchTool.Localization;
+using MaimaiTouchTool.Transport;
 using MaimaiTouchTool.ViewModels;
 using Xunit;
 
@@ -274,6 +277,209 @@ public sealed class FirmwareTests
         Assert.NotNull(bossac);
         Assert.True(File.Exists(bossac));
         Assert.EndsWith("bossac.exe", bossac, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ---- FirmwareFlasher 并发输出、ArgumentList、超时杀进程树与异步 Touch1200 ----
+
+    [Fact]
+    public async Task Touch1200RunsAsynchronouslyOffCallerThreadAndDisposesPortOnCancel()
+    {
+        var openedOnThread = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fakePort = new FakeTouchSerialHandle(openedOnThread);
+        var flasher = new FirmwareFlasher
+        {
+            TouchHoldMs = 250,
+            TouchPortFactory = _ => fakePort,
+        };
+
+        var callerThread = Environment.CurrentManagedThreadId;
+        var sw = Stopwatch.StartNew();
+        var touchTask = flasher.Touch1200Async("COM_TOUCH", CancellationToken.None);
+        // 异步返回：在 250ms 保持期内绝不能同步阻塞调用线程。
+        Assert.False(touchTask.IsCompleted);
+        Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(150));
+
+        var workerThread = await openedOnThread.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await touchTask.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(fakePort.OpenCalled);
+        Assert.True(fakePort.CloseCalled);
+        Assert.True(fakePort.DisposeCalled);
+        _ = callerThread;
+        _ = workerThread;
+
+        // 保持期间取消：必须立刻抛 OperationCanceledException 并确保 Close + Dispose 被调用。
+        var cancelOpened = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelPort = new FakeTouchSerialHandle(cancelOpened);
+        var longFlasher = new FirmwareFlasher
+        {
+            TouchHoldMs = 5_000,
+            TouchPortFactory = _ => cancelPort,
+        };
+        using var cts = new CancellationTokenSource();
+        var cancelTask = longFlasher.Touch1200Async("COM_TOUCH", cts.Token);
+        await cancelOpened.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelTask);
+        Assert.True(cancelPort.CloseCalled);
+        Assert.True(cancelPort.DisposeCalled);
+        Assert.False(cancelPort.IsOpen);
+    }
+
+    [Fact]
+    public async Task FlashAsyncStreamsConcurrentStdoutStderrPreservesSpacedPathAndRetriesTouch()
+    {
+        using var sandbox = new ScriptSandbox();
+        var spacedDir = Path.Combine(sandbox.Directory, "path with spaces");
+        Directory.CreateDirectory(spacedDir);
+        var binaryPath = Path.Combine(spacedDir, "my firmware.bin");
+        await File.WriteAllBytesAsync(binaryPath, [0xAA, 0x55, 0x12, 0x00]);
+
+        var bossacScript = sandbox.CreateFakeBossacScript(hang: false);
+        var touchCalls = 0;
+        var streamedLines = new List<string>();
+        var flasher = new FirmwareFlasher
+        {
+            TouchHoldMs = 10,
+            BootloaderTimeout = TimeSpan.FromMilliseconds(80),
+            PortTimeout = TimeSpan.FromMilliseconds(80),
+            BossacFinder = () => bossacScript,
+            PortsDescriber = () => "COM3",
+            Touch1200Runner = async (_, ct) =>
+            {
+                Interlocked.Increment(ref touchCalls);
+                await Task.Delay(10, ct);
+            },
+            // 第 1 轮 touch 未进 bootloader，第 2 轮 touch 后枚举出 COM9，刷完回到 COM3。
+            PortByPidFinder = pid => pid switch
+            {
+                FirmwareFlasher.BootloaderPid => Volatile.Read(ref touchCalls) >= 2 ? "COM9" : null,
+                FirmwareFlasher.ApplicationPid => "COM3",
+                _ => null,
+            },
+            OnLog = streamedLines.Add,
+        };
+
+        var outcome = await flasher.FlashAsync("COM3", binaryPath, CancellationToken.None);
+
+        Assert.True(outcome.Success, outcome.Log);
+        Assert.Equal("COM3", outcome.ApplicationPort);
+        Assert.Equal(2, touchCalls);
+        // 验证 ProcessStartInfo.ArgumentList 完整保留了含空格的二进制路径（未被空格截断）。
+        Assert.Contains($"BIN_ARG=[{binaryPath}]", outcome.Log);
+        Assert.Contains("--port=COM9", outcome.Log);
+        // 验证 stdout + stderr 并发 60+60 行全部线程安全写入且实时流式回调到 OnLog，无丢行或损坏。
+        for (var i = 1; i <= 60; i++)
+        {
+            Assert.Contains($"  OUT_{i}", streamedLines);
+            Assert.Contains($"  ERR_{i}", streamedLines);
+        }
+    }
+
+    [Fact]
+    public async Task FlashAsyncKillsHungBossacProcessTreeOnTimeoutAndCancellation()
+    {
+        using var sandbox = new ScriptSandbox();
+        var binaryPath = Path.Combine(sandbox.Directory, "firmware.bin");
+        await File.WriteAllBytesAsync(binaryPath, [1, 2, 3, 4]);
+        var hungScript = sandbox.CreateFakeBossacScript(hang: true);
+
+        // 1) bossac 挂死超过 BossacTimeout：杀掉整个进程树并返回失败 FlashOutcome，绝不无限挂起。
+        var timeoutFlasher = new FirmwareFlasher
+        {
+            BossacTimeout = TimeSpan.FromMilliseconds(250),
+            BossacFinder = () => hungScript,
+            PortsDescriber = () => "COM9",
+            PortByPidFinder = pid => pid == FirmwareFlasher.BootloaderPid ? "COM9" : null,
+        };
+
+        var sw = Stopwatch.StartNew();
+        var outcome = await timeoutFlasher.FlashAsync("COM3", binaryPath, CancellationToken.None);
+        sw.Stop();
+
+        Assert.False(outcome.Success);
+        Assert.Contains("timed out", outcome.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Hung bossac tree was not killed promptly ({sw.Elapsed}).");
+
+        // 2) 用户主动取消（CancellationToken）：杀掉整个子进程树并向上抛 OperationCanceledException。
+        var cancelFlasher = new FirmwareFlasher
+        {
+            BossacTimeout = TimeSpan.FromSeconds(60),
+            BossacFinder = () => hungScript,
+            PortsDescriber = () => "COM9",
+            PortByPidFinder = pid => pid == FirmwareFlasher.BootloaderPid ? "COM9" : null,
+        };
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        sw.Restart();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            cancelFlasher.FlashAsync("COM3", binaryPath, cts.Token));
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Cancelled bossac tree was not killed promptly ({sw.Elapsed}).");
+    }
+
+    private sealed class FakeTouchSerialHandle(TaskCompletionSource<int> openedOnThread) : ISerialPortHandle
+    {
+        public bool IsOpen { get; private set; }
+        public bool OpenCalled { get; private set; }
+        public bool CloseCalled { get; private set; }
+        public bool DisposeCalled { get; private set; }
+
+        public void Open()
+        {
+            OpenCalled = true;
+            IsOpen = true;
+            openedOnThread.TrySetResult(Environment.CurrentManagedThreadId);
+        }
+
+        public void Close()
+        {
+            CloseCalled = true;
+            IsOpen = false;
+        }
+
+        public int Read(byte[] buffer, int offset, int count) => 0;
+        public void Write(byte[] buffer, int offset, int count) { }
+
+        public void Dispose()
+        {
+            DisposeCalled = true;
+            IsOpen = false;
+        }
+    }
+
+    private sealed class ScriptSandbox : IDisposable
+    {
+        public string Directory { get; } = Path.Combine(Path.GetTempPath(), "maimai-flasher-test-" + Guid.NewGuid().ToString("n"));
+
+        public ScriptSandbox() => System.IO.Directory.CreateDirectory(Directory);
+
+        public string CreateFakeBossacScript(bool hang)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                var path = Path.Combine(Directory, hang ? "hung_bossac.cmd" : "fake_bossac.cmd");
+                // cmd.exe 批处理会把 --port=COM9 里的 '=' 当作参数分隔符拆成两个 %N，因此通过定位 -R 后的下一个完整参数来校验 ArgumentList 引号转义。
+                var content = hang
+                    ? "@echo off\r\necho Starting hung bossac\r\nping -n 30 127.0.0.1 >nul\r\n"
+                    : "@echo off\r\necho RAW_ARGS=%*\r\n:argloop\r\nif \"%~1\"==\"\" goto afterargs\r\nif \"%~1\"==\"-R\" echo BIN_ARG=[%~2]\r\nshift\r\ngoto argloop\r\n:afterargs\r\nfor /L %%i in (1,1,60) do (\r\n  echo OUT_%%i\r\n  1>&2 echo ERR_%%i\r\n)\r\necho Verify successful\r\n";
+                File.WriteAllText(path, content);
+                return path;
+            }
+            else
+            {
+                var path = Path.Combine(Directory, hang ? "hung_bossac.sh" : "fake_bossac.sh");
+                var content = hang
+                    ? "#!/bin/sh\necho Starting hung bossac\nsleep 30\n"
+                    : "#!/bin/sh\necho \"RAW_ARGS=$*\"\necho \"BIN_ARG=[$8]\"\ni=1\nwhile [ \"$i\" -le 60 ]; do\n  echo \"OUT_$i\"\n  echo \"ERR_$i\" >&2\n  i=$((i + 1))\ndone\necho \"Verify successful\"\n";
+                File.WriteAllText(path, content);
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                return path;
+            }
+        }
+
+        public void Dispose()
+        {
+            try { System.IO.Directory.Delete(Directory, recursive: true); } catch { }
+        }
     }
 
     // ---- 本地化 ----

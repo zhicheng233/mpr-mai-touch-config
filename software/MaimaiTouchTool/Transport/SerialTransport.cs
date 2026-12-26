@@ -16,13 +16,43 @@ public interface IByteStream : IAsyncDisposable
     // 强制中断进行中的读写（用于“取消连接”）：关闭端口即可让阻塞的读/写立即抛异常返回。
     void Abort();
 }
-public sealed class SerialByteStream(string portName, int baudRate = 115200) : IByteStream
+internal interface ISerialPortHandle : IDisposable
 {
-    private SerialPort? port;
+    bool IsOpen { get; }
+    void Open();
+    void Close();
+    int Read(byte[] buffer, int offset, int count);
+    void Write(byte[] buffer, int offset, int count);
+}
+
+public sealed class SerialByteStream : IByteStream
+{
+    private readonly string portName;
+    private readonly Func<ISerialPortHandle> portFactory;
+    private ISerialPortHandle? port;
     private readonly object gate = new();
     // 可选诊断：设置环境变量 MAIMAI_SERIAL_LOG=1 可把串口收发与请求/响应写入 %TEMP%\maimai_serial.log。
     private static readonly bool TraceEnabled = Environment.GetEnvironmentVariable("MAIMAI_SERIAL_LOG") == "1";
     private static readonly object TraceGate = new();
+
+    public SerialByteStream(string portName, int baudRate = 115200)
+        : this(portName, () => new SystemSerialPortHandle(new SerialPort(portName, baudRate)
+        {
+            // DTR/RTS：部分板子（如 SAMD21）在开串口时会因 DTR 变化而复位。保持稳定电平避免误复位。
+            DtrEnable = true,
+            RtsEnable = true,
+            ReadTimeout = 250,
+            WriteTimeout = 250,
+        }))
+    {
+    }
+
+    internal SerialByteStream(string portName, Func<ISerialPortHandle> portFactory)
+    {
+        this.portName = portName;
+        this.portFactory = portFactory;
+    }
+
     internal static void Trace(string message)
     {
         if (!TraceEnabled) return;
@@ -31,18 +61,32 @@ public sealed class SerialByteStream(string portName, int baudRate = 115200) : I
     public async Task OpenAsync(CancellationToken cancellationToken)
     {
         Trace($"Open {portName} start");
-        // DTR/RTS：部分板子（如 SAMD21）在开串口时会因 DTR 变化而复位。保持稳定电平避免误复位。
-        var created = new SerialPort(portName, baudRate) { DtrEnable = true, RtsEnable = true, ReadTimeout = 250, WriteTimeout = 250 };
+        var created = portFactory();
         // SerialPort.Open() 是同步阻塞调用，放到线程池避免卡死 UI 线程。
-        try { await Task.Run(created.Open, cancellationToken).ConfigureAwait(false); }
-        catch (Exception ex) { Trace($"Open {portName} FAILED {ex.GetType().Name}: {ex.Message}"); created.Dispose(); throw; }
-        cancellationToken.ThrowIfCancellationRequested();
-        lock (gate) port = created;
+        try
+        {
+            await Task.Run(created.Open, cancellationToken).ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                Trace($"Open {portName} cancelled after open; disposing handle");
+                try { created.Close(); } catch { }
+                created.Dispose();
+                throw new OperationCanceledException(cancellationToken);
+            }
+            lock (gate) port = created;
+        }
+        catch (Exception ex)
+        {
+            Trace($"Open {portName} FAILED {ex.GetType().Name}: {ex.Message}");
+            try { created.Close(); } catch { }
+            try { created.Dispose(); } catch { }
+            throw;
+        }
         Trace($"Open {portName} ok");
     }
     public Task CloseAsync(CancellationToken cancellationToken)
     {
-        SerialPort? local;
+        ISerialPortHandle? local;
         lock (gate) { local = port; port = null; }
         // Close() 在后台阻塞读线程仍卡住时不会立即归还句柄，必须 Dispose() 才能真正释放 COM 口，
         // 否则下一次 Open 会报 “Access to the path 'COMx' is denied”。
@@ -87,14 +131,24 @@ public sealed class SerialByteStream(string portName, int baudRate = 115200) : I
     }
     public void Abort()
     {
-        SerialPort? local;
+        ISerialPortHandle? local;
         lock (gate) local = port;
         // 仅 Close 即可让阻塞中的 Read 立即抛 InvalidOperationException 返回；
         // 真正的句柄释放交给后续的 CloseAsync()（它会 Dispose）。
         try { local?.Close(); } catch { }
     }
-    private SerialPort? Current() { lock (gate) return port; }
-    public ValueTask DisposeAsync() { SerialPort? local; lock (gate) { local = port; port = null; } try { local?.Dispose(); } catch { } return ValueTask.CompletedTask; }
+    private ISerialPortHandle? Current() { lock (gate) return port; }
+    public ValueTask DisposeAsync() { ISerialPortHandle? local; lock (gate) { local = port; port = null; } try { local?.Dispose(); } catch { } return ValueTask.CompletedTask; }
+
+    private sealed class SystemSerialPortHandle(SerialPort inner) : ISerialPortHandle
+    {
+        public bool IsOpen => inner.IsOpen;
+        public void Open() => inner.Open();
+        public void Close() => inner.Close();
+        public int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+        public void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+        public void Dispose() => inner.Dispose();
+    }
 }
 public sealed class SerialTransport(IByteStream stream) : IEventRequestClient, IAsyncDisposable
 {
@@ -102,6 +156,7 @@ public sealed class SerialTransport(IByteStream stream) : IEventRequestClient, I
     // 释放底层字节流（真正归还 COM 句柄）。CloseAsync 已 Dispose，这里再兜底一次。
     public async ValueTask DisposeAsync() { try { await stream.DisposeAsync(); } catch { } }
     public TimeSpan CommandTimeout { get; init; } = TimeSpan.FromSeconds(1);
+    internal TimeSpan CalibrationDeadlineGrace { get; init; } = TimeSpan.FromSeconds(2);
     public async Task ConnectAsync(CancellationToken cancellationToken = default) { if (State != TransportState.Disconnected) throw new InvalidOperationException("Already connected."); State = TransportState.Connecting; try { await stream.OpenAsync(cancellationToken); await SettleAsync(cancellationToken); State = TransportState.Config; } catch { State = TransportState.Disconnected; throw; } }
     // 开串口后板子可能要复位/做 ~1s 开机校准，先排空这段时间的（游戏）输出，避免后续命令被丢弃或与游戏帧混淆。
     // 按“时间窗口”排空，而不是遇到空闲就停（空闲由 ReadTimeout 的 250ms 体现）。
@@ -136,6 +191,7 @@ public sealed class SerialTransport(IByteStream stream) : IEventRequestClient, I
         using var abortOnUserCancel = cancellationToken.Register(static state => ((IByteStream)state!).Abort(), stream);
         try { await stream.WriteAsync(encoded, timeout.Token); }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { throw new TimeoutException("Serial write timed out."); }
+        catch when (cancellationToken.IsCancellationRequested) { throw new OperationCanceledException(cancellationToken); }
     }
     // 固件在 CONFIG_IDLE 空闲 30 s 后会静默退回 GAME 模式（见 PROTOCOL.md 状态机）。
     // GAME 模式下配置帧一律被丢弃、且故意不回报错（否则会污染游戏输出），
@@ -146,6 +202,7 @@ public sealed class SerialTransport(IByteStream stream) : IEventRequestClient, I
         (byte)ProtocolConstants.FrameType.SetConfig or
         (byte)ProtocolConstants.FrameType.ApplyConfig or
         (byte)ProtocolConstants.FrameType.SaveConfig or
+        (byte)ProtocolConstants.FrameType.Calibrate or
         (byte)ProtocolConstants.FrameType.StreamStart;
 
     public async Task<ProtocolFrame> SendRequestAsync(byte type, byte[] payload, CancellationToken cancellationToken = default)
@@ -161,8 +218,7 @@ public sealed class SerialTransport(IByteStream stream) : IEventRequestClient, I
         {
             SerialByteStream.Trace($"<- re-entering config mode after timeout on type=0x{type:X2}");
             try { await send((byte)ProtocolConstants.FrameType.EnterConfig, [], cancellationToken); }
-            catch (OperationCanceledException) { throw; }
-            catch { throw timeout; } // 连 ENTER_CFG 都没人应答：设备确实不在了，报原始超时
+            catch (TimeoutException) { throw timeout; } // 连 ENTER_CFG 都没人应答：设备确实不在了，报原始超时
             return await send(type, payload, cancellationToken);
         }
     }
@@ -186,15 +242,15 @@ public sealed class SerialTransport(IByteStream stream) : IEventRequestClient, I
     {
         if (State is TransportState.Disconnected or TransportState.Connecting) throw new InvalidOperationException("Transport is not ready.");
         var sequence = NextSequence();
-        await SendAsync(new ProtocolFrame(type, sequence, payload), cancellationToken);
-        SerialByteStream.Trace($"-> request type=0x{type:X2} seq={sequence}");
         var parser = new FrameParser();
         var buffer = new byte[512];
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(CommandTimeout);
-        using var abortOnUserCancel = cancellationToken.Register(static state => ((IByteStream)state!).Abort(), stream);
         try
         {
+            await SendAsync(new ProtocolFrame(type, sequence, payload), cancellationToken);
+            SerialByteStream.Trace($"-> request type=0x{type:X2} seq={sequence}");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(CommandTimeout);
+            using var abortOnUserCancel = cancellationToken.Register(static state => ((IByteStream)state!).Abort(), stream);
             while (true)
             {
                 int count;
@@ -222,33 +278,93 @@ public sealed class SerialTransport(IByteStream stream) : IEventRequestClient, I
     private async Task<(ProtocolFrame Ack, ProtocolFrame Event)> SendRequestAndWaitForEventCoreAsync(byte type, byte[] payload, byte eventType, TimeSpan eventTimeout, CancellationToken cancellationToken)
     {
         if (State is TransportState.Disconnected or TransportState.Connecting) throw new InvalidOperationException("Transport is not ready.");
-        var requestSequence = NextSequence(); SetOperationState(TransportState.Calibrating); await SendAsync(new ProtocolFrame(type, requestSequence, payload), cancellationToken);
-        var parser = new FrameParser(); var buffer = new byte[512]; ProtocolFrame? ack = null;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken); timeout.CancelAfter(eventTimeout);
-        using var abortOnUserCancel = cancellationToken.Register(static state => ((IByteStream)state!).Abort(), stream);
+        SetOperationState(TransportState.Calibrating);
+        var parser = new FrameParser();
+        var buffer = new byte[512];
         try
         {
+            // Phase 1: 等初始 ACK/ERROR（受 CommandTimeout=1s 约束）。
+            // 若固件因 30s 空闲退回 GAME 模式，CALIBRATE 会被静默丢弃；自动补发 ENTER_CFG 并重试一次。
+            ushort requestSequence;
+            ProtocolFrame ack;
+            ProtocolFrame? immediateEvent;
+            try
+            {
+                (requestSequence, ack, immediateEvent) = await SendAndWaitForInitialAckAsync(type, payload, eventType, parser, buffer, cancellationToken);
+            }
+            catch (TimeoutException ackTimeout) when (IsConfigOnlyRequest(type) && !cancellationToken.IsCancellationRequested)
+            {
+                SerialByteStream.Trace($"<- re-entering config mode after timeout on event-request type=0x{type:X2}");
+                try { await SendRequestOnceCoreAsync((byte)ProtocolConstants.FrameType.EnterConfig, [], cancellationToken); }
+                catch (TimeoutException) { throw ackTimeout; }
+                parser = new FrameParser();
+                (requestSequence, ack, immediateEvent) = await SendAndWaitForInitialAckAsync(type, payload, eventType, parser, buffer, cancellationToken);
+            }
+
+            if (ack.Type == (byte)ProtocolConstants.FrameType.Error) return (ack, ack);
+            if (immediateEvent is { } completed) return (ack, completed);
+
+            // Phase 2: 若 CALIBRATE 的 ACK 携带了 calibration_deadline_ms（4B u32 LE），按 min(eventTimeout, deadline + 2s) 等待完成事件。
+            var effectiveTimeout = ResolveEventTimeout(type, ack.Payload, eventTimeout);
+            using var eventCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            eventCts.CancelAfter(effectiveTimeout);
+            using var abortOnUserCancel = cancellationToken.Register(static state => ((IByteStream)state!).Abort(), stream);
             while (true)
             {
                 int count;
-                try { count = await stream.ReadAsync(buffer, timeout.Token); }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { throw new TimeoutException($"No completion event within {eventTimeout.TotalSeconds:0.#}s."); }
+                try { count = await stream.ReadAsync(buffer, eventCts.Token); }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { throw new TimeoutException($"No completion event within {effectiveTimeout.TotalSeconds:0.#}s."); }
                 if (cancellationToken.IsCancellationRequested) throw new OperationCanceledException(cancellationToken);
                 if (count == 0) throw new IOException("The serial device disconnected.");
                 foreach (var response in parser.Push(buffer.AsMemory(0, count), DateTimeOffset.UtcNow))
-                {
-                    if (response.Sequence == requestSequence && response.Type is (byte)ProtocolConstants.FrameType.Ack or (byte)ProtocolConstants.FrameType.Error)
-                    {
-                        if (response.Type == (byte)ProtocolConstants.FrameType.Error) return (response, response);
-                        ack = response;
-                    }
-                    if (ack is { } accepted && response.Sequence == requestSequence && response.Type == eventType) return (accepted, response);
-                }
+                    if (response.Sequence == requestSequence && response.Type == eventType) return (ack, response);
             }
         }
-        catch (TimeoutException) { throw; }
-        catch { State = TransportState.Disconnected; throw; }
+        catch (TimeoutException) { SerialByteStream.Trace($"<- TIMEOUT event-request type=0x{type:X2}"); throw; }
+        catch (OperationCanceledException) { SerialByteStream.Trace($"<- CANCELLED event-request type=0x{type:X2}"); State = TransportState.Disconnected; throw; }
+        catch (Exception ex) { SerialByteStream.Trace($"<- FAILED event-request type=0x{type:X2} {ex.GetType().Name}: {ex.Message}"); State = TransportState.Disconnected; throw; }
         finally { if (State == TransportState.Calibrating) SetOperationState(TransportState.Config); }
+    }
+    private async Task<(ushort Sequence, ProtocolFrame Ack, ProtocolFrame? ImmediateEvent)> SendAndWaitForInitialAckAsync(
+        byte type, byte[] payload, byte eventType, FrameParser parser, byte[] buffer, CancellationToken cancellationToken)
+    {
+        var requestSequence = NextSequence();
+        await SendAsync(new ProtocolFrame(type, requestSequence, payload), cancellationToken);
+        SerialByteStream.Trace($"-> event-request type=0x{type:X2} seq={requestSequence}");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(CommandTimeout);
+        using var abortOnUserCancel = cancellationToken.Register(static state => ((IByteStream)state!).Abort(), stream);
+        while (true)
+        {
+            int count;
+            try { count = await stream.ReadAsync(buffer, timeout.Token); }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { throw new TimeoutException($"No response to frame type {type} within {CommandTimeout.TotalSeconds:0.#}s."); }
+            if (cancellationToken.IsCancellationRequested) throw new OperationCanceledException(cancellationToken);
+            if (count == 0) throw new IOException("The serial device disconnected.");
+
+            ProtocolFrame? ack = null;
+            ProtocolFrame? immediateEvent = null;
+            foreach (var response in parser.Push(buffer.AsMemory(0, count), DateTimeOffset.UtcNow))
+            {
+                if (ack is null && response.Sequence == requestSequence && response.Type is (byte)ProtocolConstants.FrameType.Ack or (byte)ProtocolConstants.FrameType.Error)
+                {
+                    ack = response;
+                    if (response.Type == (byte)ProtocolConstants.FrameType.Error) return (requestSequence, response, null);
+                }
+                else if (ack is not null && immediateEvent is null && response.Sequence == requestSequence && response.Type == eventType)
+                {
+                    immediateEvent = response;
+                }
+            }
+            if (ack is { } accepted) return (requestSequence, accepted, immediateEvent);
+        }
+    }
+    private TimeSpan ResolveEventTimeout(byte type, byte[] ackPayload, TimeSpan eventTimeout)
+    {
+        if (type != (byte)ProtocolConstants.FrameType.Calibrate || ackPayload.Length < 8) return eventTimeout;
+        var deadlineMs = BinaryPrimitives.ReadUInt32LittleEndian(ackPayload.AsSpan(4, 4));
+        var bounded = TimeSpan.FromMilliseconds(deadlineMs) + CalibrationDeadlineGrace;
+        return bounded < eventTimeout ? bounded : eventTimeout;
     }
     public async Task StreamDebugAsync(ushort requestedRateHz, Action<DebugFrame> onFrame, CancellationToken cancellationToken = default)
     {
