@@ -168,8 +168,10 @@ uint8_t activeSlot = 0;
 bool conditioning = true;
 TouchState touchState;
 Compensation compensation;
+#ifdef ARDUINO
 uint32_t compensationSamples[touchmap::KeyCount] = {};
 uint8_t compensationCursor = 0;
+#endif
 uint8_t frameBuffer[RuntimeFrameLength] = {};
 uint8_t responseCache[RuntimeFrameLength] = {};
 uint16_t responseCacheLength = 0;
@@ -179,7 +181,9 @@ uint16_t cachedPayloadCrc = 0;
 bool responseCacheValid = false;
 bool cacheResponse = false;
 uint32_t lastConfigActivity = 0;
+#ifdef ARDUINO
 uint32_t lastWatchdogKickMs = 0;
+#endif
 uint32_t nextStreamFrame = 0;
 uint16_t streamRate = 0;
 // 录制掩码模式（协议 1.3）：0x91 可变长帧。旧工具发 2B STREAM_START 时全部置默认值，行为与 0x90 完全一致。
@@ -271,7 +275,7 @@ void sendVersion(const protocol::Frame& frame) {
   sendAck(frame.type, frame.sequence, result, sizeof(result));
 }
 
-void clearSession() {
+void clearSession(bool resetParser = true) {
   responseCacheValid = false;
   responseCacheLength = 0;
   cacheResponse = false;
@@ -280,7 +284,7 @@ void clearSession() {
   touchState.reset();
   compensation.reset();
   legacyParser.reset();
-  framedParser.clearRejected();
+  if (resetParser) framedParser.reset();
 }
 
 bool prepareRequest(const protocol::Frame& frame) {
@@ -376,7 +380,7 @@ void handleFrame(const protocol::Frame& frame) {
     calibration.cancel();
     conditioning = !mpr.startAll(applied);
     mode = FirmwareMode::GAME;
-    clearSession();
+    clearSession(false);
     sendAck(frame.type, frame.sequence);
     return;
   }
@@ -445,7 +449,6 @@ void handleFrame(const protocol::Frame& frame) {
     }
     case protocol::TypeApplyConfig: {
       if (!mpr.applyConfig(staged)) {
-        mpr.applyConfig(applied);
         sendError(frame.type, frame.sequence, protocol::StatusHardware);
         return;
       }
@@ -467,6 +470,7 @@ void handleFrame(const protocol::Frame& frame) {
         sendError(frame.type, frame.sequence, protocol::StatusHardware);
         return;
       }
+      mpr.clearI2cErrorSnapshot();
       // Keep electrodes enabled so MPR121 baseline tracking continues during sampling.
       calibration.start(frame.payload[0], static_cast<uint16_t>(frame.payload[1]) |
                         (static_cast<uint16_t>(frame.payload[2]) << 8), currentTime,
@@ -543,6 +547,8 @@ void sampleCompensation() {
     if (!config::compensationSelected(applied, key) || currentTime - compensationSamples[key] < 8) continue;
     compensationSamples[key] = currentTime;
     const uint8_t board = touchmap::UnpackBoard(applied.keyMap[key]);
+    if (mode == FirmwareMode::STREAMING && streamMasked && streamChannelMask != 0 &&
+        ((streamChannelMask >> (12u * board)) & 0xFFFULL) == 0) continue;
     const uint8_t channel = touchmap::UnpackChannel(applied.keyMap[key]);
     uint16_t filtered = 0, baseline = 0;
     uint16_t hardwareBits = 0;
@@ -666,27 +672,42 @@ void sendDebugFrame(uint32_t nowMs) {
             firmware_state::maskedDebugPayloadSize(streamFieldMask));
 }
 
-void drainRejectedToLegacy() {
-  if (mode != FirmwareMode::GAME) {
-    framedParser.clearRejected();
-    return;
-  }
+bool drainRejectedToLegacy() {
   uint8_t rejectedByte = 0;
-  while (framedParser.popRejected(&rejectedByte)) {
+  if (framedParser.popRejected(&rejectedByte)) {
+    if (mode != FirmwareMode::GAME) return true;
     uint8_t legacyCommand[protocol::LegacyCommandLength] = {};
     if (legacyParser.feed(rejectedByte, legacyCommand)) {
       handleLegacy(legacyCommand);
     }
+    return true;
   }
+  return false;
 }
 
 void dispatchParsedResult(protocol::FrameResult frameResult) {
-  drainRejectedToLegacy();
+  // Rejected bytes preceding this result are drained before advancing the parser.
   if (frameResult == protocol::FrameResult::Complete) {
     handleFrame(receivedFrame);
   } else if (frameResult != protocol::FrameResult::None) {
     if (mode != FirmwareMode::GAME) {
       sendError(receivedFrame.type, receivedFrame.sequence, protocol::StatusBadFrame);
+    }
+  }
+}
+
+template <typename Available, typename Read, typename Now>
+void serviceInput(Available available, Read read, Now now) {
+  framedParser.expire(now());
+  const uint32_t inputStart = now();
+  for (uint8_t work = 0; work < 64 && static_cast<uint32_t>(now() - inputStart) < 20; ++work) {
+    if (drainRejectedToLegacy()) continue;
+    if (framedParser.hasPending()) {
+      dispatchParsedResult(framedParser.pollPending(now(), &receivedFrame));
+    } else if (available()) {
+      dispatchParsedResult(framedParser.feed(static_cast<uint8_t>(read()), now(), &receivedFrame));
+    } else {
+      break;
     }
   }
 }
@@ -738,26 +759,17 @@ void loop() {
       mpr.snapshot(filtered, baseline, status);
       calibration.observe(currentTime, applied, filtered, baseline, status, mpr.allOnline());
     }
-  } else if (!conditioning) {
-    mpr.pollHealth(currentTime);
-  } else if (!mpr.isHalted()) {
-    // 若上电瞬间全部板卡尚未就绪（而非收到游戏 {xxLx} HALT），后台退避重探测直至恢复。
-    mpr.pollHealth(currentTime);
+  } else if (!conditioning || !mpr.isHalted()) {
+    bool boardEnabled[touchmap::BoardCount];
+    for (uint8_t board = 0; board < touchmap::BoardCount; ++board)
+      boardEnabled[board] = mode != FirmwareMode::STREAMING || !streamMasked ||
+          streamChannelMask == 0 || ((streamChannelMask >> (12u * board)) & 0xFFFULL) != 0;
+    mpr.pollHealth(currentTime, boardEnabled);
     if (mpr.anyInitialized()) conditioning = false;
   }
 
-  if (mode == FirmwareMode::GAME && framedParser.active()) {
-    framedParser.expire(currentTime);
-    drainRejectedToLegacy();
-  }
-
-  while (Serial.available() > 0) {
-    const uint8_t value = static_cast<uint8_t>(Serial.read());
-    dispatchParsedResult(framedParser.feed(value, currentTime, &receivedFrame));
-    while (framedParser.hasPending()) {
-      dispatchParsedResult(framedParser.pollPending(currentTime, &receivedFrame));
-    }
-  }
+  serviceInput([]() { return Serial.available(); }, []() { return Serial.read(); },
+               []() { return uint32_t(millis()); });
 
   if (mode == FirmwareMode::GAME || mode == FirmwareMode::STREAMING) sampleCompensation();
   if (mode == FirmwareMode::GAME) loopGame();

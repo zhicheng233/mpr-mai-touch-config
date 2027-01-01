@@ -244,9 +244,10 @@ public sealed class SerialTransport(IByteStream stream) : IEventRequestClient, I
         var sequence = NextSequence();
         var parser = new FrameParser();
         var buffer = new byte[512];
+        var encoded = new ProtocolFrame(type, sequence, payload).Encode();
         try
         {
-            await SendAsync(new ProtocolFrame(type, sequence, payload), cancellationToken);
+            await WriteWithTimeoutAsync(encoded, cancellationToken);
             SerialByteStream.Trace($"-> request type=0x{type:X2} seq={sequence}");
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(CommandTimeout);
@@ -278,27 +279,39 @@ public sealed class SerialTransport(IByteStream stream) : IEventRequestClient, I
     private async Task<(ProtocolFrame Ack, ProtocolFrame Event)> SendRequestAndWaitForEventCoreAsync(byte type, byte[] payload, byte eventType, TimeSpan eventTimeout, CancellationToken cancellationToken)
     {
         if (State is TransportState.Disconnected or TransportState.Connecting) throw new InvalidOperationException("Transport is not ready.");
+        var requestSequence = NextSequence();
+        var encoded = new ProtocolFrame(type, requestSequence, payload).Encode();
         SetOperationState(TransportState.Calibrating);
         var parser = new FrameParser();
         var buffer = new byte[512];
         try
         {
-            // Phase 1: 等初始 ACK/ERROR（受 CommandTimeout=1s 约束）。
-            // 若固件因 30s 空闲退回 GAME 模式，CALIBRATE 会被静默丢弃；自动补发 ENTER_CFG 并重试一次。
-            ushort requestSequence;
+            // Replay the exact request before considering GAME recovery: the first ACK
+            // may have been lost after the device already started calibration.
             ProtocolFrame ack;
-            ProtocolFrame? immediateEvent;
+            ProtocolFrame? immediateEvent = null;
             try
             {
-                (requestSequence, ack, immediateEvent) = await SendAndWaitForInitialAckAsync(type, payload, eventType, parser, buffer, cancellationToken);
+                try
+                {
+                    ack = await SendAndWaitForInitialAckAsync(type, requestSequence, encoded, eventType, parser, buffer, e => immediateEvent = e, cancellationToken);
+                }
+                catch (TimeoutException) when (IsConfigOnlyRequest(type) && !cancellationToken.IsCancellationRequested)
+                {
+                    ack = await SendAndWaitForInitialAckAsync(type, requestSequence, encoded, eventType, parser, buffer, e => immediateEvent = e, cancellationToken);
+                }
             }
-            catch (TimeoutException ackTimeout) when (IsConfigOnlyRequest(type) && !cancellationToken.IsCancellationRequested)
+            catch (TimeoutException) when (IsConfigOnlyRequest(type) && immediateEvent is null && !cancellationToken.IsCancellationRequested)
             {
-                SerialByteStream.Trace($"<- re-entering config mode after timeout on event-request type=0x{type:X2}");
-                try { await SendRequestOnceCoreAsync((byte)ProtocolConstants.FrameType.EnterConfig, [], cancellationToken); }
-                catch (TimeoutException) { throw ackTimeout; }
+                SerialByteStream.Trace($"<- re-entering config mode after silent replay on event-request type=0x{type:X2}");
+                ProtocolFrame? enter = null;
+                try { enter = await SendRequestOnceCoreAsync((byte)ProtocolConstants.FrameType.EnterConfig, [], cancellationToken); }
+                catch (TimeoutException) { }
+                if (enter is not { Type: (byte)ProtocolConstants.FrameType.Ack }) throw;
                 parser = new FrameParser();
-                (requestSequence, ack, immediateEvent) = await SendAndWaitForInitialAckAsync(type, payload, eventType, parser, buffer, cancellationToken);
+                requestSequence = NextSequence();
+                encoded = new ProtocolFrame(type, requestSequence, payload).Encode();
+                ack = await SendAndWaitForInitialAckAsync(type, requestSequence, encoded, eventType, parser, buffer, e => immediateEvent = e, cancellationToken);
             }
 
             if (ack.Type == (byte)ProtocolConstants.FrameType.Error) return (ack, ack);
@@ -325,11 +338,10 @@ public sealed class SerialTransport(IByteStream stream) : IEventRequestClient, I
         catch (Exception ex) { SerialByteStream.Trace($"<- FAILED event-request type=0x{type:X2} {ex.GetType().Name}: {ex.Message}"); State = TransportState.Disconnected; throw; }
         finally { if (State == TransportState.Calibrating) SetOperationState(TransportState.Config); }
     }
-    private async Task<(ushort Sequence, ProtocolFrame Ack, ProtocolFrame? ImmediateEvent)> SendAndWaitForInitialAckAsync(
-        byte type, byte[] payload, byte eventType, FrameParser parser, byte[] buffer, CancellationToken cancellationToken)
+    private async Task<ProtocolFrame> SendAndWaitForInitialAckAsync(
+        byte type, ushort requestSequence, byte[] encoded, byte eventType, FrameParser parser, byte[] buffer, Action<ProtocolFrame> onEvent, CancellationToken cancellationToken)
     {
-        var requestSequence = NextSequence();
-        await SendAsync(new ProtocolFrame(type, requestSequence, payload), cancellationToken);
+        await WriteWithTimeoutAsync(encoded, cancellationToken);
         SerialByteStream.Trace($"-> event-request type=0x{type:X2} seq={requestSequence}");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(CommandTimeout);
@@ -343,20 +355,15 @@ public sealed class SerialTransport(IByteStream stream) : IEventRequestClient, I
             if (count == 0) throw new IOException("The serial device disconnected.");
 
             ProtocolFrame? ack = null;
-            ProtocolFrame? immediateEvent = null;
             foreach (var response in parser.Push(buffer.AsMemory(0, count), DateTimeOffset.UtcNow))
             {
-                if (ack is null && response.Sequence == requestSequence && response.Type is (byte)ProtocolConstants.FrameType.Ack or (byte)ProtocolConstants.FrameType.Error)
-                {
+                if (response.Sequence != requestSequence) continue;
+                if (ack is null && response.Type is (byte)ProtocolConstants.FrameType.Ack or (byte)ProtocolConstants.FrameType.Error)
                     ack = response;
-                    if (response.Type == (byte)ProtocolConstants.FrameType.Error) return (requestSequence, response, null);
-                }
-                else if (ack is not null && immediateEvent is null && response.Sequence == requestSequence && response.Type == eventType)
-                {
-                    immediateEvent = response;
-                }
+                else if (response.Type == eventType)
+                    onEvent(response);
             }
-            if (ack is { } accepted) return (requestSequence, accepted, immediateEvent);
+            if (ack is { } accepted) return accepted;
         }
     }
     private TimeSpan ResolveEventTimeout(byte type, byte[] ackPayload, TimeSpan eventTimeout)

@@ -57,8 +57,8 @@ inline bool toHardwareThresholds(uint16_t softwareDelta, uint16_t hysteresis,
   if (!toHardwareThreshold(softwareDelta, &rawTouch)) return false;
   const uint16_t releaseCounts = config::releaseDelta(softwareDelta, hysteresis);
   if (!toHardwareThreshold(releaseCounts, &rawRelease)) return false;
-  *hardwareTouch = rawTouch;
-  *hardwareRelease = clampHardwareRelease(rawTouch, rawRelease);
+  *hardwareTouch = rawTouch < 2 ? 2 : rawTouch;
+  *hardwareRelease = clampHardwareRelease(*hardwareTouch, rawRelease);
   return true;
 }
 }  // namespace mpr121_validation
@@ -79,7 +79,7 @@ class Mpr121Hardware {
   bool readSignal(uint8_t board, uint8_t channel, uint16_t* filteredValue, uint16_t* baselineValue);
   bool readTouchStatus(uint8_t board, uint16_t* touchedValue);
   // 后台每 250 ms 轮询一块板卡的 ECR(0x5E) 或重探测离线板卡，ESD 掉电复位后自动单板自愈。
-  void pollHealth(uint32_t nowMs);
+  void pollHealth(uint32_t nowMs, const bool* boardEnabled = nullptr);
   void snapshot(uint16_t filteredValues[touchmap::ChannelCount],
                 uint16_t baselineValues[touchmap::ChannelCount],
                 uint8_t status[touchmap::BoardCount]);
@@ -100,6 +100,7 @@ class Mpr121Hardware {
   void setHostSample(uint8_t board, uint8_t channel, uint16_t filteredValue,
                      uint16_t baselineValue);
   void recordI2cError(uint8_t board);
+  void clearI2cErrorSnapshot();
   uint16_t i2cErrors() const { return i2cErrors_; }
 
 #ifndef ARDUINO
@@ -107,6 +108,7 @@ class Mpr121Hardware {
   void injectHostI2cFailures(uint8_t board, uint8_t count);
   void setHostTouchStatusRaw(uint8_t board, uint16_t raw16);
   void setHostRegister(uint8_t board, uint8_t reg, uint8_t value);
+  void failHostRegisterAccess(uint8_t board, uint8_t reg, bool write, uint8_t count);
   uint8_t hostRegister(uint8_t board, uint8_t reg) const;
 #endif
 
@@ -115,6 +117,8 @@ class Mpr121Hardware {
   // 否则大尺寸 ITO 电极在固定 16µA 下充不满，filtered/baseline 趋近 0，触摸永不触发。
   bool configureHardware(uint8_t board);
   bool applyBoardConfig(uint8_t board, const config::Config& value);
+  bool prepareBoard(uint8_t board);
+  bool applyValidated(const config::Config& value, bool requireAll);
   bool reinitBoard(uint8_t board);
   bool readAndHealTouchStatus(uint8_t board, uint16_t* cleanBits);
   bool busWriteRegister(uint8_t board, uint8_t reg, uint8_t value);
@@ -137,6 +141,9 @@ class Mpr121Hardware {
   struct HostBoardSim {
     bool present = true;
     mutable uint8_t transientFailures = 0;
+    mutable uint8_t failureReg = 0;
+    mutable uint8_t registerFailures = 0;
+    mutable bool failWrites = false;
     uint8_t regs[0x81] = {};
   };
   HostBoardSim hostSim_[touchmap::BoardCount];

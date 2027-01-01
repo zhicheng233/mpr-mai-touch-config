@@ -67,6 +67,7 @@ void FrameParser::resetCandidate() {
   length_ = 0;
   expectedLength_ = 0;
   active_ = false;
+  candidateReplayed_ = false;
 }
 
 void FrameParser::reset() {
@@ -101,43 +102,20 @@ void FrameParser::clearRejected() {
 
 void FrameParser::expire(uint32_t nowMs) {
   if (active_ && static_cast<uint32_t>(nowMs - lastByteMs_) >= FrameTimeoutMs) {
-    for (uint16_t i = 0; i < length_; ++i) pushRejected(buffer_[i]);
+    if (length_ == 1) {
+      if (!candidateReplayed_) pushRejected(buffer_[0]);
+    } else { resyncFromError(length_, nowMs); return; }
     resetCandidate();
   }
 }
 
-bool FrameParser::willEmitResult(uint8_t nextByte) const {
-  if (!active_) return false;
-  if (length_ == 1) return false;
-  if (length_ >= MaxFrameLength) return true;
-  if (length_ == 7) {
-    if (!isSupportedVersion(buffer_[2])) return true;
-    const uint16_t payloadLength =
-        static_cast<uint16_t>(buffer_[6]) | (static_cast<uint16_t>(nextByte) << 8);
-    return payloadLength > MaxPayload;
-  }
-  return expectedLength_ != 0 && static_cast<uint16_t>(length_ + 1) == expectedLength_;
-}
-
-void FrameParser::drainReplayNonEmitting(uint32_t nowMs) {
-  while (replayHead_ < replayEnd_ && !willEmitResult(replay_[replayHead_])) {
-    const uint8_t nextByte = replay_[replayHead_++];
-    Frame ignored = {};
-    stepOne(nextByte, nowMs, &ignored);
-  }
-  if (replayHead_ == replayEnd_) {
-    replayHead_ = 0;
-    replayEnd_ = 0;
-  }
-}
 
 void FrameParser::resyncFromError(uint16_t failedLength, uint32_t nowMs) {
   if (failedLength == 0) {
     resetCandidate();
     return;
   }
-  // 首字节 Sync0 已确认不属于合法帧，输出到 rejected 队列；将后缀 [1..failedLength-1] 逐字节重放。
-  pushRejected(buffer_[0]);
+  // A confirmed framed candidate is never replayed as legacy data.
   const uint16_t suffixLength = static_cast<uint16_t>(failedLength - 1);
   uint8_t suffix[MaxFrameLength] = {};
   for (uint16_t i = 0; i < suffixLength; ++i) suffix[i] = buffer_[1 + i];
@@ -166,29 +144,31 @@ void FrameParser::resyncFromError(uint16_t failedLength, uint32_t nowMs) {
     replayEnd_ = total;
   }
 
-  drainReplayNonEmitting(nowMs);
+  (void)nowMs;
 }
 
 FrameResult FrameParser::stepOne(uint8_t byte, uint32_t nowMs, Frame* output) {
   lastByteMs_ = nowMs;
   if (!active_) {
     if (byte != Sync0) {
-      pushRejected(byte);
+      if (!replaying_) pushRejected(byte);
       return FrameResult::None;
     }
     buffer_[0] = byte;
     length_ = 1;
+    candidateReplayed_ = replaying_;
     active_ = true;
     return FrameResult::None;
   }
   if (length_ == 1 && byte != Sync1) {
     // 此前暂存的 Sync0 不是合法帧头。
-    pushRejected(buffer_[0]);
+    if (!candidateReplayed_) pushRejected(buffer_[0]);
     if (byte == Sync0) {
       buffer_[0] = byte;
+      candidateReplayed_ = replaying_;
       return FrameResult::None;
     }
-    pushRejected(byte);
+    if (!replaying_) pushRejected(byte);
     resetCandidate();
     return FrameResult::None;
   }
@@ -238,19 +218,16 @@ FrameResult FrameParser::stepOne(uint8_t byte, uint32_t nowMs, Frame* output) {
 }
 
 FrameResult FrameParser::pollPending(uint32_t nowMs, Frame* output) {
-  while (replayHead_ < replayEnd_) {
-    const uint8_t nextByte = replay_[replayHead_++];
-    if (replayHead_ == replayEnd_) {
-      replayHead_ = 0;
-      replayEnd_ = 0;
-    }
-    const FrameResult result = stepOne(nextByte, nowMs, output);
-    if (result != FrameResult::None) {
-      drainReplayNonEmitting(nowMs);
-      return result;
-    }
+  if (!hasPending()) return FrameResult::None;
+  const uint8_t nextByte = replay_[replayHead_++];
+  if (replayHead_ == replayEnd_) {
+    replayHead_ = 0;
+    replayEnd_ = 0;
   }
-  return FrameResult::None;
+  replaying_ = true;
+  const FrameResult result = stepOne(nextByte, nowMs, output);
+  replaying_ = false;
+  return result;
 }
 
 FrameResult FrameParser::feed(uint8_t byte, uint32_t nowMs, Frame* output) {

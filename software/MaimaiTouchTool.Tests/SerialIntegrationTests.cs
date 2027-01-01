@@ -506,6 +506,68 @@ public sealed class SerialIntegrationTests
     }
 
     [Fact]
+    public async Task OversizedRequestsLeaveTheConnectionUsable()
+    {
+        await using var endpoint = new FakeSerialEndpoint();
+        await using var transport = await EnterConfigAsync(endpoint);
+        var oversized = new byte[ProtocolConstants.MaxPayload + 1];
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => transport.SendRequestAsync((byte)ProtocolConstants.FrameType.GetConfig, oversized));
+        Assert.Equal(TransportState.Config, transport.State);
+        Assert.Equal((byte)ProtocolConstants.FrameType.Ack, (await transport.SendRequestAsync((byte)ProtocolConstants.FrameType.GetConfig, [])).Type);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => transport.SendRequestAndWaitForEventAsync(
+            (byte)ProtocolConstants.FrameType.Calibrate, oversized, (byte)ProtocolConstants.FrameType.CalDone, TimeSpan.FromSeconds(1)));
+        Assert.Equal(TransportState.Config, transport.State);
+        Assert.Equal((byte)ProtocolConstants.FrameType.Ack, (await transport.SendRequestAsync((byte)ProtocolConstants.FrameType.GetConfig, [])).Type);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LostCalibrationAckReplaysWithoutExecutingAgain(bool eventBeforeReplayAck)
+    {
+        await using var stream = new ReplayCalibrationStream(eventBeforeReplayAck, false);
+        await using var transport = new SerialTransport(stream) { CommandTimeout = TimeSpan.FromMilliseconds(100) };
+        transport.SetOperationState(TransportState.Config);
+        var (ack, done) = await transport.SendRequestAndWaitForEventAsync(
+            (byte)ProtocolConstants.FrameType.Calibrate, new CalibratePayload(0, 0).Encode(),
+            (byte)ProtocolConstants.FrameType.CalDone, TimeSpan.FromSeconds(2));
+        Assert.Equal((byte)ProtocolConstants.FrameType.Ack, ack.Type);
+        Assert.Equal((byte)ProtocolConstants.FrameType.CalDone, done.Type);
+        Assert.Equal(1, stream.Executions);
+        Assert.Equal(2, stream.Requests.Count);
+        Assert.Equal(stream.Requests[0].Encode(), stream.Requests[1].Encode());
+    }
+
+    [Fact]
+    public async Task CalibrationReplayErrorIsReturnedWithoutReentering()
+    {
+        await using var stream = new ReplayCalibrationStream(false, true);
+        await using var transport = new SerialTransport(stream) { CommandTimeout = TimeSpan.FromMilliseconds(100) };
+        transport.SetOperationState(TransportState.Config);
+        var (ack, done) = await transport.SendRequestAndWaitForEventAsync(
+            (byte)ProtocolConstants.FrameType.Calibrate, new CalibratePayload(0, 0).Encode(),
+            (byte)ProtocolConstants.FrameType.CalDone, TimeSpan.FromSeconds(2));
+        Assert.Equal((byte)ProtocolConstants.FrameType.Error, ack.Type);
+        Assert.Equal(ack, done);
+        Assert.Equal(1, stream.Executions);
+        Assert.Equal(2, stream.Requests.Count);
+    }
+
+    [Fact]
+    public async Task ReplayAckWithoutCompletionTimesOutWithoutReexecuting()
+    {
+        await using var stream = new ReplayCalibrationStream(false, false) { OmitCompletion = true };
+        await using var transport = new SerialTransport(stream) { CommandTimeout = TimeSpan.FromMilliseconds(100) };
+        transport.SetOperationState(TransportState.Config);
+        await Assert.ThrowsAsync<TimeoutException>(() => transport.SendRequestAndWaitForEventAsync(
+            (byte)ProtocolConstants.FrameType.Calibrate, new CalibratePayload(0, 0).Encode(),
+            (byte)ProtocolConstants.FrameType.CalDone, TimeSpan.FromMilliseconds(100)));
+        Assert.Equal(1, stream.Executions);
+        Assert.Equal(2, stream.Requests.Count);
+        Assert.Equal(TransportState.Config, transport.State);
+    }
+
+    [Fact]
     public async Task CalibrateAutoRecoversViaEnterConfigAfterFirmwareIdleTimeout()
     {
         await using var endpoint = new FakeSerialEndpoint();
@@ -527,6 +589,10 @@ public sealed class SerialIntegrationTests
         Assert.Equal(CalibrationStatus.Success, CalDonePayload.Decode(result.Event.Payload).Status);
         Assert.Equal(TransportState.Config, transport.State);
         Assert.Equal(ProtocolConstants.DeviceMode.ConfigIdle, endpoint.Mode);
+        var calibrations = endpoint.Requests.Where(r => r.Type == (byte)ProtocolConstants.FrameType.Calibrate).ToArray();
+        Assert.Equal(3, calibrations.Length);
+        Assert.Equal(calibrations[0].Sequence, calibrations[1].Sequence);
+        Assert.NotEqual(calibrations[1].Sequence, calibrations[2].Sequence);
         Assert.True(endpoint.Requests.Count(r => r.Type == (byte)ProtocolConstants.FrameType.EnterConfig) >= 2);
     }
 
@@ -626,6 +692,41 @@ public sealed class SerialIntegrationTests
         public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken) => inner.ReadAsync(buffer, cancellationToken);
         public void Abort() => inner.Abort();
         public ValueTask DisposeAsync() => inner.DisposeAsync();
+    }
+
+    private sealed class ReplayCalibrationStream(bool eventBeforeReplayAck, bool replayError) : IByteStream
+    {
+        private readonly System.Threading.Channels.Channel<byte[]> rx = System.Threading.Channels.Channel.CreateUnbounded<byte[]>();
+        public List<ProtocolFrame> Requests { get; } = [];
+        public int Executions { get; private set; }
+        public bool OmitCompletion { get; init; }
+        public Task OpenAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task CloseAsync(CancellationToken cancellationToken) { rx.Writer.TryComplete(); return Task.CompletedTask; }
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)
+        {
+            var request = ProtocolFrame.Decode(bytes.Span);
+            Requests.Add(request);
+            if (Requests.Count == 1) { Executions++; return ValueTask.CompletedTask; }
+            var ack = replayError
+                ? new ProtocolFrame((byte)ProtocolConstants.FrameType.Error, request.Sequence, new ErrorPayload(request.Type, (byte)ProtocolConstants.ErrorStatus.Busy, 0).Encode())
+                : new ProtocolFrame((byte)ProtocolConstants.FrameType.Ack, request.Sequence, new AckPayload(request.Type, 0, (byte)ProtocolConstants.DeviceMode.Calibrating, 0, BitConverter.GetBytes(1000u)).Encode());
+            if (replayError) { rx.Writer.TryWrite(ack.Encode()); return ValueTask.CompletedTask; }
+            if (OmitCompletion) { rx.Writer.TryWrite(ack.Encode()); return ValueTask.CompletedTask; }
+            var done = new ProtocolFrame((byte)ProtocolConstants.FrameType.CalDone, request.Sequence,
+                new CalDonePayload(CalibrationStatus.Success, CalibrationReason.None, Enumerable.Repeat((ushort)700, 48).ToArray(), Enumerable.Repeat((ushort)20, 48).ToArray(), []).Encode());
+            if (eventBeforeReplayAck) { rx.Writer.TryWrite(done.Encode()); rx.Writer.TryWrite(ack.Encode()); }
+            else { rx.Writer.TryWrite(ack.Encode()); rx.Writer.TryWrite(done.Encode()); }
+            return ValueTask.CompletedTask;
+        }
+        public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            if (!await rx.Reader.WaitToReadAsync(cancellationToken)) return 0;
+            if (!rx.Reader.TryRead(out var bytes)) return 0;
+            bytes.AsMemory().CopyTo(buffer);
+            return bytes.Length;
+        }
+        public void Abort() => rx.Writer.TryComplete();
+        public ValueTask DisposeAsync() { rx.Writer.TryComplete(); return ValueTask.CompletedTask; }
     }
 
     private sealed class ScriptedCalibrationStream(uint deadlineMs, bool emitCalDone, bool coalesceCalDoneWithAck) : IByteStream

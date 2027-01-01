@@ -260,7 +260,7 @@ save()                                    # 满意了再落盘
 ```
 
 运行时阈值模型：`touchDelta = clamp(baseThreshold + sensOffset + electrodeOffset, 1, 1023)`，
-芯片寄存器写 `ceil(touchDelta/4)`。
+芯片触摸寄存器写 `max(2, ceil(touchDelta/4))`，释放寄存器至少为 1 且小于触摸寄存器，避免零释放阈值卡键。`threshold` 返回的仍是软件请求值；实际硬件触发值按上述规则量化后乘 4。
 
 ### 读遥测
 
@@ -269,12 +269,14 @@ save()                                    # 满意了再落盘
 | 字段 | 含义 |
 | --- | --- |
 | `keys` | 48 个元素，下标 `board*12+channel`，值是键名（未映射为 `unmapped`）。有这张表就不用自己算通道归属 |
-| `threshold` | 每个通道的判定阈值（固件同一套算法）。拿 `maxDrop` 跟它比就知道这个键够不够灵敏 |
-| `maxDrop` | 每个通道 filtered 相对 baseline 的最大下降量。判断灵敏度的核心数字 |
-| `touchedFrames` | 每个通道被判为触摸的帧数 |
-| `filtered` / `baseline` | 末帧数值，用来看通道是否在线、基线是否异常（如无 I2C 时为 0） |
+| `threshold` | 每个通道的软件请求阈值，按板级值和逐键偏移计算；硬件量化规则见上文 |
+| `maxDrop` | 每个通道有效样本中 filtered 相对 baseline 的最大下降量 |
+| `touchedFrames` | 每个通道在有效样本中被判为触摸的帧数 |
+| `filtered` / `baseline` | 最后一个有效样本的数值；从未收到有效样本时为 0 |
 | `touchedKeys` | 这段时间里被按下的键及帧数 |
 | `focus` | 指定了 `key` 或 `board+channel` 时才有：该通道只在数值变化时记录的 `[时间戳, filtered, baseline, 触摸]` 序列 |
+
+汇总只接纳板卡在线、初始化完成、基线有效且当帧无 I2C 错误的数据，filtered/baseline 均须在 `1..1023`。无效样本不进入下降量、触摸计数或焦点序列；恢复后继续累计。`frames`、帧率及 I2C 错误仍反映实际收帧，末尾的 `chipStatus` 可用于判断当前故障，不能仅凭保留的最后有效值认定设备仍健康。
 
 判读要点：
 

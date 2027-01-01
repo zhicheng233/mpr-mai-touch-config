@@ -34,11 +34,16 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     private ConfigBlob applied = ConfigBlob.Defaults();
     private ConfigBlob? persisted;
     private string selectedPort = string.Empty;
+    private string sessionPort = string.Empty;
+    private int guidedPreferenceVersion;
+    private int guidedTrialPreferenceVersion;
+    private ConfigBlob? guidedTrialCandidate;
     private string statusMessage = Localizer.Instance["Msg.SelectPort"];
     private ConnectionStatus status = ConnectionStatus.Disconnected;
     private bool isDirty;
     private bool hasConflict;
     private bool isBusy;
+    private bool gameOwnsBusy;
     private CancellationTokenSource? calibrationCancellation;
     private CancellationTokenSource? streamCancellation;
     private Task? debugStreamTask;
@@ -148,7 +153,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     public MainViewModel(Func<string, (SerialTransport Transport, IRequestClient Client)>? transportFactory = null)
     {
         this.transportFactory = transportFactory ?? (port => { var serial = new SerialTransport(new SerialByteStream(port)); return (serial, serial); });
-        RefreshPortsCommand = new AsyncCommand(() => { RefreshPorts(); return Task.CompletedTask; });
+        RefreshPortsCommand = new AsyncCommand(() => { RefreshPorts(); return Task.CompletedTask; }, () => !IsBusy && !IsConnected);
         // 允许从 未连接/错误/不支持 任一非连接态重试；连接中或已连接则禁用（避免并发）。
         ConnectCommand = new AsyncCommand(ConnectAsync, () => !IsBusy && !IsConnected && !string.IsNullOrWhiteSpace(SelectedPort));
         DisconnectCommand = new AsyncCommand(DisconnectAsync, () => IsConnected && !IsBusy);
@@ -286,10 +291,11 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     public ObservableCollection<TouchKeyModel> TouchKeys { get; } = TouchTestModelFactory.Create();
     public string SelectedPort { get => selectedPort; set { selectedPort = value; OnPropertyChanged(); FirmwareInfo.SetTargetPort(value); RefreshCommands(); } }
     public string StatusMessage { get => statusMessage; private set { statusMessage = value; OnPropertyChanged(); } }
-    public ConnectionStatus Status { get => status; private set { status = value; OnPropertyChanged(); OnPropertyChanged(nameof(StatusLabel)); OnPropertyChanged(nameof(IsConnected)); RefreshCommands(); } }
+    public ConnectionStatus Status { get => status; private set { status = value; OnPropertyChanged(); OnPropertyChanged(nameof(StatusLabel)); OnPropertyChanged(nameof(IsConnected)); OnPropertyChanged(nameof(CanSelectPort)); RefreshCommands(); } }
     public string StatusLabel => Status switch { ConnectionStatus.Connected => Localizer.Instance["Status.Connected"], ConnectionStatus.Connecting => Localizer.Instance["Status.Connecting"], ConnectionStatus.Error => Localizer.Instance["Status.Error"], ConnectionStatus.Unsupported => Localizer.Instance["Status.Unsupported"], _ => Localizer.Instance["Status.Disconnected"] };
     public bool IsConnected => Status == ConnectionStatus.Connected;
-    public bool IsBusy { get => isBusy; private set { isBusy = value; OnPropertyChanged(); RefreshCommands(); } }
+    public bool CanSelectPort => !IsBusy && !IsConnected;
+    public bool IsBusy { get => isBusy; private set { isBusy = value; OnPropertyChanged(); OnPropertyChanged(nameof(CanSelectPort)); RefreshCommands(); } }
     public bool IsDirty { get => isDirty; private set { isDirty = value; OnPropertyChanged(); RefreshCommands(); } }
     public bool HasConflict { get => hasConflict; private set { hasConflict = value; OnPropertyChanged(); RefreshCommands(); } }
     public string DirtyLabel => IsDirty ? Localizer.Instance["Dirty.Staged"] : Localizer.Instance["Dirty.None"];
@@ -319,6 +325,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     {
         if (keyTriggerPercents.Count == 0) return;
         keyTriggerPercents.Clear();
+        guidedPreferenceVersion++;
         InvalidatePassedGuidedVerification();
         OnPropertyChanged(nameof(HasGuidedKeyPreferenceOverrides));
         OnPropertyChanged(nameof(CurrentKeyTriggerPercent));
@@ -336,6 +343,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         if (!keyTriggerPercents.ContainsKey(keyIndex) && clamped == guidedTriggerPercent) return;
         if (clamped == guidedTriggerPercent) keyTriggerPercents.Remove(keyIndex);
         else keyTriggerPercents[keyIndex] = clamped;
+        guidedPreferenceVersion++;
         InvalidatePassedGuidedVerification();
         OnPropertyChanged(nameof(HasGuidedKeyPreferenceOverrides));
         if (guidedSession?.CurrentTarget?.KeyIndex == keyIndex)
@@ -359,6 +367,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
             var clamped = Math.Clamp(value, 20, 90);
             if (guidedTriggerPercent == clamped) return;
             guidedTriggerPercent = clamped;
+            guidedPreferenceVersion++;
             InvalidatePassedGuidedVerification();
             OnPropertyChanged();
             OnPropertyChanged(nameof(GuidedTriggerRatio));
@@ -463,11 +472,9 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     internal ConfigBlob AppliedConfig => applied;
     /// <summary>编辑器里的暂存配置（未 apply 的改动）。</summary>
     internal ConfigBlob StagedConfig => Editor.ToConfig();
-    internal string ConnectedPort => IsConnected ? SelectedPort : string.Empty;
+    internal string ConnectedPort => IsConnected ? sessionPort : string.Empty;
     internal IEventRequestClient? EventClient => client as IEventRequestClient;
 
-    /// <summary>从 MCP 指定端口时用：设置下拉框再走 GUI 的完整连接流程。</summary>
-    internal void SelectPort(string port) => SelectedPort = port;
 
     private void EnsureMcpIdleForCommand()
     {
@@ -570,9 +577,10 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
 
     // MCP 也是走这两条路径（GUI 里的「连接 / 断开」按钮），所以进度、错误提示、
     // 状态灯都和手工操作完全一致，AI 做的每一步在界面上都看得见。
-    internal Task McpConnectAsync(CancellationToken cancellationToken = default)
+    internal Task McpConnectAsync(string port, CancellationToken cancellationToken = default)
     {
         if (IsBusy) throw new InvalidOperationException("the GUI is busy with another operation");
+        SelectedPort = port;
         return ConnectAsync(cancellationToken);
     }
     internal Task McpDisconnectAsync(CancellationToken cancellationToken = default)
@@ -585,6 +593,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
 
     private async Task ConnectAsync(CancellationToken cancellationToken)
     {
+        var port = SelectedPort;
         connectCancellation = new CancellationTokenSource();
         // 整体超时兜底：即使某步卡住也不会永久挂起（用户仍可用“取消”即时中断）。
         using var overall = CancellationTokenSource.CreateLinkedTokenSource(connectCancellation.Token, cancellationToken);
@@ -593,11 +602,12 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         IsBusy = true; Status = ConnectionStatus.Connecting; StatusMessage = Localizer.Instance["Msg.Opening"]; RefreshCommands();
         try
         {
-            if (guidedTrial is not null && !string.Equals(guidedTrialPort, SelectedPort, StringComparison.OrdinalIgnoreCase))
+            if (guidedTrial is not null && !string.Equals(guidedTrialPort, port, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException(Localizer.Instance["Guided.ReconnectOriginal"]);
             // 上一次连接可能失败/中断而残留了未释放的传输对象（会占着 COM 句柄），先清掉再新建。
             if (transport is not null) await DisconnectTransportAsync();
-            (transport, client) = transportFactory(SelectedPort); workflow = new ConfigurationWorkflow(client);
+            sessionPort = port;
+            (transport, client) = transportFactory(port); workflow = new ConfigurationWorkflow(client);
             await transport.ConnectAsync(token);
             var version = await workflow.RequestAsync(ProtocolConstants.FrameType.Version, [], token);
             var ack = ReadAck(version, ProtocolConstants.FrameType.Version);
@@ -623,7 +633,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
                 guidedVerification = null;
             }
             applied = deviceConfig; Editor.Update(applied); WireEditor(); IsDirty = false; Telemetry.ApplyThresholds(applied); ResetMappingHistory();
-            var identity = new DeviceIdentity(SelectedPort, null, ack.Result[0], ack.Result[1]);
+            var identity = new DeviceIdentity(port, null, ack.Result[0], ack.Result[1]);
             var path = ConfigPath(identity);
             if (File.Exists(path))
             {
@@ -662,6 +672,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     private async Task DisconnectAsync(CancellationToken cancellationToken)
     {
         IsBusy = true;
+        gameOwnsBusy = false;
         StatusMessage = Localizer.Instance["Msg.Disconnecting"];
         RefreshCommands();
         try
@@ -760,7 +771,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         await workflow.SaveAsync(cancellationToken);
         try
         {
-            var document = new ConfigDocument(new DeviceIdentity(SelectedPort, null), applied, new ConfigStatus(false, false));
+            var document = new ConfigDocument(new DeviceIdentity(sessionPort, null), applied, new ConfigStatus(false, false));
             await ConfigJsonStore.SaveAtomicAsync(ConfigPath(document.Device), document);
             persisted = applied; HasConflict = false; OnPropertyChanged(nameof(ConflictLabel)); SaveMappingSnapshot("save");
             return new SaveOutcome(true, null);
@@ -805,7 +816,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
     {
         try
         {
-            var path = ConfigPath(new DeviceIdentity(SelectedPort, null));
+            var path = ConfigPath(new DeviceIdentity(sessionPort, null));
             var local = await ConfigJsonStore.LoadAsync(path); Editor.Update(local.Config); WireEditor(); HasConflict = false; IsDirty = true; OnPropertyChanged(nameof(ConflictLabel)); ResetMappingHistory(); StatusMessage = Localizer.Instance["Msg.LocalStaged"];
         }
         catch (Exception ex) { StatusMessage = Localizer.Instance["Msg.LocalStageFailed"] + UserMessage(ex); }
@@ -1065,6 +1076,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
             CalibrationProgress = 0;
             CalibrationLabel = Localizer.Instance["Cal.Failed"] + UserMessage(ex);
             if (transport?.State == TransportState.Disconnected) await MarkTransportLostAsync();
+            ReportCommandFailure(Localizer.Instance["Msg.CalibrationReadbackFailed"], ex);
         }
         finally { calibrationCancellation.Dispose(); calibrationCancellation = null; IsBusy = false; RefreshCommands(); }
     }
@@ -1107,9 +1119,8 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         if (done.Status == CalibrationStatus.Success)
         {
             // 校准只改 RAM 已应用阈值；补发一次 GET_CFG 读回真实的新配置，再同步编辑器与遥测阈值。
-            ConfigBlob? current = null;
-            try { current = await ReadConfigWithRecoveryAsync(cancellationToken); applied = current; Editor.Update(applied); WireEditor(); IsDirty = false; OnPropertyChanged(nameof(DirtyLabel)); Telemetry.ApplyThresholds(applied); }
-            catch (Exception ex) { StatusMessage = Localizer.Instance["Msg.CalibrationReadbackFailed"] + UserMessage(ex); }
+            var current = await ReadConfigWithRecoveryAsync(cancellationToken);
+            applied = current; Editor.Update(applied); WireEditor(); IsDirty = false; OnPropertyChanged(nameof(DirtyLabel)); Telemetry.ApplyThresholds(applied);
             PublishCalibrationResult(CalibrationSummary.From(previous, current, done));
         }
         else
@@ -1410,12 +1421,20 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
                         missed, (falseTouches & (1UL << input.KeyIndex)) != 0,
                         verified?.ReleaseStuck == true, verified?.ReleaseUpper ?? 0);
                 }
-                if (!guidedVerification.Passed && guidedSource is not null && guidedMeasurements.Count > 0)
+                if ((!guidedVerification.Passed || guidedPreferenceVersion != guidedTrialPreferenceVersion) && guidedSource is not null && guidedMeasurements.Count > 0)
                 {
                     guidedResult = GuidedCalibrationAlgorithm.Compute(
                         guidedMeasurements.Values.OrderBy(i => i.KeyIndex).ToArray(),
                         guidedSource,
                         GetKeyTriggerRatio);
+                    if (guidedVerification.Passed && guidedTrialCandidate is not null)
+                    {
+                        var keys = GuidedKeys.Where(k => k.Adopt).Select(k => k.Outcome.KeyIndex).ToHashSet();
+                        var boards = GuidedBoards.Where(b => b.Adopt).Select(b => b.Index).ToHashSet();
+                        var candidate = GuidedCalibrationAlgorithm.Apply(guidedResult, guidedSource,
+                            key => keys.Contains(key.KeyIndex), board => boards.Contains(board.BoardIndex));
+                        if (!candidate.Encode().AsSpan().SequenceEqual(guidedTrialCandidate.Encode())) guidedVerification = null;
+                    }
                 }
                 PublishGuidedResult();
             }
@@ -1547,11 +1566,11 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         {
             guidedSession = null;
             await EndGuidedStreamAsync();
+            if (guidedResult is not null) RecomputeGuidedResult();
             if (guidedTrial is not null && !await RestoreGuidedTrialAsync()) return;
             guidedVerifying = false;
             guidedVerification = null;
             foreach (var preview in GuidedKeys) preview.VerificationReason = null;
-            if (guidedResult is not null) RecomputeGuidedResult();
             GuidedStepLabel = Localizer.Instance["Guided.Cancelled"];
             StatusMessage = Localizer.Instance["Guided.Cancelled"];
         }
@@ -1799,15 +1818,16 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         GameFrameRate = 0; gameRateWindowStart = DateTimeOffset.UtcNow;
         var token = source.Token;
         IsBusy = true; RefreshCommands(); StatusMessage = Localizer.Instance["Msg.GameStarting"];
+        gameOwnsBusy = true;
         try
         {
             // 进入 GAME 模式：板子回 ACK 后随即开始流；容忍 IllegalState/Busy（可能已在游戏态）。
             try { await workflow.RequestAsync(ProtocolConstants.FrameType.ExitConfig, [], token); }
             catch (InvalidOperationException) { /* 已在 GAME/其他态：继续尝试读取流 */ }
-            IsBusy = false; StatusMessage = Localizer.Instance["Msg.GameRunning"]; RefreshCommands();
+            IsBusy = false; gameOwnsBusy = false; StatusMessage = Localizer.Instance["Msg.GameRunning"]; RefreshCommands();
             var rateTimer = ReportGameRateAsync(token);
             try { await transport.StreamGameFramesAsync(ApplyGameBits, token); }
-            finally { try { await rateTimer; } catch (OperationCanceledException) { } }
+            finally { source.Cancel(); try { await rateTimer; } catch (OperationCanceledException) { } }
         }
         catch (OperationCanceledException) { StatusMessage = Localizer.Instance["Msg.GameStopped"]; }
         catch (IOException ex) { await MarkTransportLostAsync(); StatusMessage = Localizer.Instance["Msg.GameFailed"] + UserMessage(ex); }
@@ -1816,7 +1836,7 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
         {
             if (ReferenceEquals(gameCancellation, source)) gameCancellation = null;
             foreach (var key in TouchKeys) key.IsPressed = false;
-            IsBusy = false;
+            if (gameOwnsBusy) { gameOwnsBusy = false; IsBusy = false; }
             GameFrameRate = 0;
             RefreshCommands();
         }
@@ -1857,15 +1877,15 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
 
     private async Task StopGameModeAsync()
     {
-        await StopGameStreamCoreAsync();
-        // 回到配置模式；容忍 AlreadyConfigured（板子可能仍在配置态）。
-        if (workflow is not null && IsConnected)
+        IsBusy = true;
+        gameOwnsBusy = false;
+        try
         {
-            IsBusy = true;
-            try { await EnterConfigAsync(CancellationToken.None); }
-            catch (Exception ex) { ReportCommandFailure(Localizer.Instance["Msg.GameFailed"], ex); }
-            finally { IsBusy = false; RefreshCommands(); }
+            await StopGameStreamCoreAsync();
+            if (workflow is not null && IsConnected) await EnterConfigAsync(CancellationToken.None);
         }
+        catch (Exception ex) { ReportCommandFailure(Localizer.Instance["Msg.GameFailed"], ex); }
+        finally { IsBusy = false; RefreshCommands(); }
     }
 
     private async Task<ConfigBlob> ReadConfigAsync(CancellationToken cancellationToken = default)
@@ -1905,9 +1925,9 @@ public sealed partial class MainViewModel : NotifyModel, IAsyncDisposable
             catch (InvalidOperationException ex)
             {
                 last = ex;
-                try { await workflow!.RequestAsync(ProtocolConstants.FrameType.StreamStop, [], cancellationToken); } catch { }
-                // 固件校准收尾（cancel + mode 切换）在 CAL_DONE 之后，给它一点时间稳定到 CONFIG_IDLE。
-                try { await Task.Delay(120, cancellationToken); } catch (OperationCanceledException) { throw last; }
+                try { await workflow!.RequestAsync(ProtocolConstants.FrameType.StreamStop, [], cancellationToken); }
+                catch (InvalidOperationException) { }
+                await Task.Delay(120, cancellationToken);
             }
         }
         throw last ?? new InvalidOperationException("GET_CFG could not be read back.");

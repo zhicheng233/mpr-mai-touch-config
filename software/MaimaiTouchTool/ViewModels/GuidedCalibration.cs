@@ -132,8 +132,7 @@ public static class GuidedCalibrationAlgorithm
     public const int MinimumSafeThreshold = 8;
 
     /// <summary>Mirror firmware clamp + ceil conversion, including its fixed release hysteresis.</summary>
-    public static int HardwareReleaseThreshold(int threshold) =>
-        (Math.Max(0, Math.Clamp(threshold, 1, 1023) - ReleaseHysteresis) + StepQuantum - 1) / StepQuantum;
+    public static int HardwareReleaseThreshold(int threshold) => HardwareThresholds.FromSoftwareDelta(threshold).Release;
     /// <summary>baseThreshold(255) + sensOffset(127) + electrodeOffset(127) 的可表达上限。</summary>
     public const int MaxRepresentableThreshold = 255 + 127 + 127;
     public const int MinElectrodeOffset = -127;

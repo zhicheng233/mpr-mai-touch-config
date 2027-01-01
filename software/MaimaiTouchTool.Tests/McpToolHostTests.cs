@@ -454,6 +454,28 @@ public sealed class McpToolHostTests
         Assert.Null(response);
     }
 
+    [Theory]
+    [InlineData("{}", -32600)]
+    [InlineData("{\"method\":null}", -32600)]
+    [InlineData("{\"method\":42}", -32600)]
+    [InlineData("{\"id\":null,\"method\":false}", -32600)]
+    [InlineData("{\"method\":\"unknown\"}", null)]
+    [InlineData("{\"id\":null,\"method\":\"unknown\"}", -32601)]
+    public async Task ServerDistinguishesInvalidRequestsFromNotifications(string json, int? errorCode)
+    {
+        var (host, _) = NewHost();
+        var response = await new McpServer(host).HandleAsync(JsonNode.Parse(json)!.AsObject(), CancellationToken.None);
+        if (errorCode is null)
+        {
+            Assert.Null(response);
+            return;
+        }
+        Assert.NotNull(response);
+        Assert.True(response!.ContainsKey("id"));
+        Assert.Null(response["id"]);
+        Assert.Equal(errorCode.Value, response["error"]!["code"]!.GetValue<int>());
+    }
+
     [Fact]
     public async Task UnknownMethodsReturnJsonRpcError()
     {

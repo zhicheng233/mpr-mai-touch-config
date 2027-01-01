@@ -80,6 +80,9 @@ public sealed class TelemetryAccumulator
         {
             var filtered = frame.Filtered[channel];
             var baseline = frame.Baseline[channel];
+            if ((frame.ChipStatus[channel / KeyMapping.PortCount] & 0x0F) != 0x07 ||
+                filtered is < 1 or > 1023 || baseline is < 1 or > 1023)
+                continue;
             filteredLast[channel] = filtered;
             baselineLast[channel] = baseline;
 
@@ -124,7 +127,7 @@ public sealed class TelemetryAccumulator
             ["rateHz"] = frames > 1 && lastTimestamp > firstTimestamp
                 ? Math.Round((frames - 1) * 1000d / (lastTimestamp - firstTimestamp), 1)
                 : 0d,
-            ["i2cErrors"] = i2cErrors,
+            ["i2cErrors"] = (int)i2cErrors,
             ["chipStatus"] = Numbers(chipStatus),
             // 通道表：下标是 board*12+channel。有这张表，模型不用先算一遍归属。
             ["keys"] = new JsonArray(labels.Select(label => (JsonNode)label).ToArray()),

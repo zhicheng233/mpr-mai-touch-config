@@ -26,3 +26,23 @@ endif()
 
 add_test(NAME firmware_host_tests COMMAND firmware_host_tests)
 set_tests_properties(firmware_host_tests PROPERTIES LABELS "firmware;host")
+
+add_executable(firmware_runtime_tests
+    test_runtime.cpp
+    ../src/protocol.cpp
+    ../src/config.cpp
+    ../src/compensation.cpp
+    ../src/eeprom_store.cpp
+    ../src/mpr121.cpp
+    ../src/touch_state.cpp
+    ../src/calibration.cpp
+    ../src/firmware_state.cpp
+)
+target_include_directories(firmware_runtime_tests PRIVATE ../src)
+if(MSVC)
+    target_compile_options(firmware_runtime_tests PRIVATE /utf-8)
+else()
+    target_compile_options(firmware_runtime_tests PRIVATE -Wall -Wextra -Werror -Wno-unused-function)
+endif()
+add_test(NAME firmware_runtime_tests COMMAND firmware_runtime_tests)
+set_tests_properties(firmware_runtime_tests PROPERTIES LABELS "firmware;host")

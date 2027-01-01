@@ -31,8 +31,7 @@ public sealed class GuiSession(MainViewModel viewModel) : IMcpSession
                 $"the GUI is already connected to {vm.ConnectedPort}; disconnect first");
         }
         // 走 GUI 的完整连接流程：版本校验、能力位检查、ENTER_CFG、GET_CFG、本地 JSON 冲突检测都照做。
-        vm.SelectPort(port);
-        await vm.McpConnectAsync(cancellationToken);
+        await vm.McpConnectAsync(port, cancellationToken);
         if (!vm.IsConnected) throw new InvalidOperationException(vm.StatusMessage);
         return $"connected to {port}, mode=config, boards=4, electrodes=34";
     }, cancellationToken);
@@ -97,20 +96,15 @@ public sealed class GuiSession(MainViewModel viewModel) : IMcpSession
         cancellationToken.ThrowIfCancellationRequested();
         if (Dispatcher.UIThread.CheckAccess()) return await action();
         var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var reg = cancellationToken.Register(
-            static state =>
-            {
-                var (tcs, ct) = ((TaskCompletionSource<T>, CancellationToken))state!;
-                tcs.TrySetCanceled(ct);
-            },
-            (completion, cancellationToken));
+        var state = 0; // 0 = queued, 1 = started, 2 = canceled before dispatch
+        using var reg = cancellationToken.Register(() =>
+        {
+            if (Interlocked.CompareExchange(ref state, 2, 0) == 0)
+                completion.TrySetCanceled(cancellationToken);
+        });
         var dispatch = Dispatcher.UIThread.InvokeAsync(async () =>
         {
-            if (cancellationToken.IsCancellationRequested)
-            {
-                completion.TrySetCanceled(cancellationToken);
-                return;
-            }
+            if (Interlocked.CompareExchange(ref state, 1, 0) != 0) return;
             try { completion.TrySetResult(await action()); }
             catch (OperationCanceledException ex)
             {

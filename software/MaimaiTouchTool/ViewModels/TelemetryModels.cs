@@ -50,8 +50,8 @@ public sealed class TelemetryChannelModel : NotifyModel
 
     // 触摸触发的下降量阈值（delta = baseThreshold + sensOffset + electrodeOffset），由配置决定。
     public ushort Threshold { get => threshold; private set { threshold = value; OnPropertyChanged(); OnPropertyChanged(nameof(ThresholdValue)); } }
-    // 触发触摸时的 filtered 值（进度条上标记点的位置）：touch 当 filtered <= baseline - threshold。
-    public double ThresholdValue => Math.Clamp((double)Baseline - threshold, 0, 1023);
+    // 进度条标记实际硬件触摸阈值；Threshold 仍保留软件 delta。
+    public double ThresholdValue => Math.Clamp((double)Baseline - HardwareThresholds.FromSoftwareDelta(threshold).Touch * HardwareThresholds.Scale, 0, 1023);
 
     public void ApplyThreshold(ushort value) => Threshold = value;
 

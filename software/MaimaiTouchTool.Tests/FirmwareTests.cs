@@ -256,12 +256,12 @@ public sealed class FirmwareTests
     }
 
     [Fact]
-    public void FlashingWithNoBinaryFailsWithoutTouchingHardware()
+    public async Task FlashingWithNoBinaryFailsWithoutTouchingHardware()
     {
         var missing = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("n"), "firmware.json");
         var model = new FirmwareViewModel(missing);
 
-        var ok = model.FlashAsync("COM3", CancellationToken.None).GetAwaiter().GetResult();
+        var ok = await model.FlashAsync("COM3", CancellationToken.None);
 
         Assert.False(ok);
         Assert.True(model.FlashFailed);
@@ -373,6 +373,73 @@ public sealed class FirmwareTests
             Assert.Contains($"  OUT_{i}", streamedLines);
             Assert.Contains($"  ERR_{i}", streamedLines);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FlashAsyncDoesNotStartBossacWhenPortLookupCancels(bool cancelDuringWait)
+    {
+        using var sandbox = new ScriptSandbox();
+        var binaryPath = Path.Combine(sandbox.Directory, "firmware.bin");
+        await File.WriteAllBytesAsync(binaryPath, [1]);
+        using var cts = new CancellationTokenSource();
+        var lookups = 0;
+        var processCalled = false;
+        var flasher = new FirmwareFlasher
+        {
+            BossacFinder = () => "bossac",
+            PortsDescriber = () => "COM3",
+            Touch1200Runner = (_, _) => Task.CompletedTask,
+            PortByPidFinder = _ =>
+            {
+                if (cancelDuringWait && Interlocked.Increment(ref lookups) == 1) return null;
+                cts.Cancel();
+                return "COM9";
+            },
+            ProcessRunner = (_, _, _, _, _) =>
+            {
+                processCalled = true;
+                return Task.FromResult((0, "Verify successful"));
+            },
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => flasher.FlashAsync("COM3", binaryPath, cts.Token));
+        Assert.False(processCalled);
+    }
+
+    [Fact]
+    public async Task FlashAsyncDoesNotStartBossacWhenCancelledByLogCallback()
+    {
+        using var sandbox = new ScriptSandbox();
+        var binaryPath = Path.Combine(sandbox.Directory, "firmware.bin");
+        await File.WriteAllBytesAsync(binaryPath, [1]);
+        using var cts = new CancellationTokenSource();
+        var processCalled = false;
+        var flasher = new FirmwareFlasher
+        {
+            BossacFinder = () => "bossac",
+            PortsDescriber = () => "COM3",
+            PortByPidFinder = _ => "COM9",
+            OnLog = line => { if (line.StartsWith("bossac --port=")) cts.Cancel(); },
+            ProcessRunner = (_, _, _, _, _) =>
+            {
+                processCalled = true;
+                return Task.FromResult((0, "Verify successful"));
+            },
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => flasher.FlashAsync("COM3", binaryPath, cts.Token));
+        Assert.False(processCalled);
+    }
+
+    [Fact]
+    public async Task RunAsyncObservesCancellationBeforeStartingProcess()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            FirmwareFlasher.RunAsync("nonexistent-bossac", [], TimeSpan.FromSeconds(1), null, cts.Token));
     }
 
     [Fact]

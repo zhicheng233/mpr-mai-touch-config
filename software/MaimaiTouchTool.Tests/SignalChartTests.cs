@@ -25,11 +25,28 @@ public sealed class SignalChartTests
         Assert.True(point.Touched);
         var board = config.Boards[KeyMapping.BoardOf(config.Mapping[16])];
         var threshold = Math.Clamp(board.BaseThreshold + board.SensOffset + config.ElectrodeOffsets[16], 1, 1023);
-        Assert.Equal((threshold + 3) / 4 * 4, point.TouchThreshold);
-        Assert.Equal(GuidedCalibrationAlgorithm.HardwareReleaseThreshold(threshold) * 4, point.ReleaseThreshold);
+        var hardware = HardwareThresholds.FromSoftwareDelta(threshold);
+        Assert.Equal(hardware.Touch * 4, point.TouchThreshold);
+        Assert.Equal(hardware.Release * 4, point.ReleaseThreshold);
         model.SelectedKeyIndex = 0;
         Assert.Equal(380, Assert.Single(model.Points()).Filtered);
         Assert.False(Assert.Single(model.Points()).Touched);
+    }
+
+    [Theory]
+    [InlineData(1, 8, 4)]
+    [InlineData(4, 8, 4)]
+    [InlineData(9, 12, 8)]
+    public void ChartShowsHardwareThresholdsAtLowDeltas(byte delta, int touch, int release)
+    {
+        var defaults = ConfigBlob.Defaults();
+        var boards = defaults.Boards.Select(_ => new BoardConfig(delta, 0, 1, 1, 2, 0)).ToArray();
+        var config = defaults with { Boards = boards, ElectrodeOffsets = new sbyte[34] };
+        var model = new SignalChartModel();
+        model.Add(Frame(100), config);
+        var point = Assert.Single(model.Points());
+        Assert.Equal(touch, point.TouchThreshold);
+        Assert.Equal(release, point.ReleaseThreshold);
     }
 
     [Fact]

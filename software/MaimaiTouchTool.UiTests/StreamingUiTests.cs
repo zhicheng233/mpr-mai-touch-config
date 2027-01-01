@@ -5,6 +5,8 @@ using Avalonia.Headless.XUnit;
 using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using MaimaiTouchTool.Localization;
+using System.Text.Json.Nodes;
+using MaimaiTouchTool.Mcp;
 using MaimaiTouchTool.Protocol;
 using MaimaiTouchTool.Transport;
 using MaimaiTouchTool.ViewModels;
@@ -30,6 +32,162 @@ public sealed class StreamingUiTests
         await UiCommandCanStartStopRestartSwitchTabsAndDisconnectWhileStreaming();
         await GuidedCaptureAndDiagnosticsRemainResponsiveAndCollapsedByDefault();
         await UiThemeSwitchingUpdatesWindowVisualsWithoutExceptions();
+        await McpConnectCannotChangePortDuringGuiConnect();
+        await CanceledMcpCallHoldsGateUntilGuiCleanupFinishes();
+        await GameDisconnectKeepsBusyUntilCloseAndHandlesUnplug();
+    }
+
+    private sealed class BlockingOpenStream : IByteStream
+    {
+        private readonly FakeSerialEndpoint inner = new();
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseOpen { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource CleaningUp { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseCleanup { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task OpenAsync(CancellationToken cancellationToken)
+        {
+            Entered.TrySetResult();
+            try { await ReleaseOpen.Task.WaitAsync(cancellationToken); }
+            catch (OperationCanceledException)
+            {
+                CleaningUp.TrySetResult();
+                await ReleaseCleanup.Task;
+                throw;
+            }
+            await inner.OpenAsync(cancellationToken);
+        }
+
+        public Task CloseAsync(CancellationToken cancellationToken) => inner.CloseAsync(cancellationToken);
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken) => inner.WriteAsync(bytes, cancellationToken);
+        public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken) => inner.ReadAsync(buffer, cancellationToken);
+        public void Abort() => inner.Abort();
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+    }
+
+    private sealed class BlockingCloseStream : IByteStream
+    {
+        public FakeSerialEndpoint Inner { get; } = new();
+        public TaskCompletionSource Closing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task OpenAsync(CancellationToken cancellationToken) => Inner.OpenAsync(cancellationToken);
+        public async Task CloseAsync(CancellationToken cancellationToken)
+        {
+            Closing.TrySetResult();
+            await Release.Task;
+            await Inner.CloseAsync(cancellationToken);
+        }
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken) => Inner.WriteAsync(bytes, cancellationToken);
+        public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken) => Inner.ReadAsync(buffer, cancellationToken);
+        public void Abort() => Inner.Abort();
+        public ValueTask DisposeAsync() => Inner.DisposeAsync();
+    }
+
+    private static async Task GameDisconnectKeepsBusyUntilCloseAndHandlesUnplug()
+    {
+        var stream = new BlockingCloseStream();
+        await using var vm = new MainViewModel(_ => { var transport = new SerialTransport(stream); return (transport, transport); });
+        vm.SelectedPort = "COM_GAME_LOCK_TEST";
+        await vm.RunConnectForTestAsync();
+        var game = vm.RunGameModeForTestAsync();
+        await Until(() => vm.IsGameMode && !vm.IsBusy);
+        var disconnect = vm.RunDisconnectForTestAsync();
+        try
+        {
+            await stream.Closing.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(vm.IsBusy);
+            Assert.False(vm.ConnectCommand.CanExecute(null));
+        }
+        finally { stream.Release.TrySetResult(); }
+        await disconnect.WaitAsync(TimeSpan.FromSeconds(3));
+        await game.WaitAsync(TimeSpan.FromSeconds(3));
+
+        var endpoint = new FakeSerialEndpoint();
+        await using var unplugVm = new MainViewModel(_ => { var transport = new SerialTransport(endpoint); return (transport, transport); });
+        unplugVm.SelectedPort = "COM_GAME_UNPLUG_TEST";
+        await unplugVm.RunConnectForTestAsync();
+        var unplugGame = unplugVm.RunGameModeForTestAsync();
+        await Until(() => unplugVm.IsGameMode && !unplugVm.IsBusy);
+        endpoint.Disconnect();
+        await unplugGame.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.False(unplugVm.IsConnected);
+    }
+
+    private static async Task McpConnectCannotChangePortDuringGuiConnect()
+    {
+        var stream = new BlockingOpenStream();
+        string? openedPort = null;
+        await using var vm = new MainViewModel(port =>
+        {
+            openedPort = port;
+            var transport = new SerialTransport(stream);
+            return (transport, transport);
+        });
+        vm.SelectedPort = "COM_FIRST";
+        var first = vm.RunConnectForTestAsync();
+        try
+        {
+            await stream.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            var session = new GuiSession(vm);
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => session.ConnectAsync("COM_SECOND", CancellationToken.None));
+            Assert.Contains("busy", error.Message);
+            Assert.Equal("COM_FIRST", vm.SelectedPort);
+            Assert.Equal("COM_FIRST", openedPort);
+            vm.SelectedPort = "COM_NEXT";
+            Assert.False(vm.CanSelectPort);
+            Assert.False(vm.RefreshPortsCommand.CanExecute(null));
+            stream.ReleaseOpen.TrySetResult();
+            await first.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(vm.IsConnected, vm.StatusMessage);
+            Assert.Equal("COM_FIRST", session.PortName);
+            Assert.Equal("COM_NEXT", vm.SelectedPort);
+            Assert.False(vm.CanSelectPort);
+        }
+        finally
+        {
+            stream.ReleaseOpen.TrySetResult();
+            stream.ReleaseCleanup.TrySetResult();
+            await first;
+        }
+    }
+
+    private static async Task CanceledMcpCallHoldsGateUntilGuiCleanupFinishes()
+    {
+        var stream = new BlockingOpenStream();
+        await using var vm = new MainViewModel(_ =>
+        {
+            var transport = new SerialTransport(stream);
+            return (transport, transport);
+        });
+        var host = new McpToolHost(new GuiSession(vm));
+        using var cancellation = new CancellationTokenSource();
+        var first = Task.Run(() => host.CallAsync("connect", new JsonObject { ["port"] = "COM_CANCEL" }, cancellation.Token));
+        Task<(string Text, bool IsError)>? second = null;
+        try
+        {
+            await stream.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            cancellation.Cancel();
+            await stream.CleaningUp.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            var submitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            second = Task.Run(() =>
+            {
+                var call = host.CallAsync("save", new JsonObject(), CancellationToken.None);
+                submitted.TrySetResult();
+                return call;
+            });
+            await submitted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+            Assert.False(first.IsCompleted);
+            Assert.False(second.IsCompleted);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            stream.ReleaseOpen.TrySetResult();
+            stream.ReleaseCleanup.TrySetResult();
+            try { await first.WaitAsync(TimeSpan.FromSeconds(5)); } catch (OperationCanceledException) { }
+            if (second is not null) await second.WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     private static async Task UiThemeSwitchingUpdatesWindowVisualsWithoutExceptions()
