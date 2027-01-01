@@ -1,11 +1,18 @@
 #include <cassert>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
+
+// Match the main host suite: checks and their side effects must run in Release.
+#undef assert
+#define assert(condition) do { if (!(condition)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); std::exit(1); } } while (0)
 
 #include "../src/main.cpp"
 
 struct Input {
   std::vector<uint8_t> bytes;
-  size_t offset = 0;
+  std::size_t offset = 0;
   uint32_t clock = 0;
   uint32_t tick = 0;
   void run() {

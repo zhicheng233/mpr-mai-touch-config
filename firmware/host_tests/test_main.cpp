@@ -853,7 +853,7 @@ int main() {
     uint8_t outerWith8[18] = {protocol::Sync0, protocol::Sync1, protocol::Version,
                               protocol::TypeStreamStart, 0x01, 0x00, 8, 0};
     memcpy(outerWith8 + 10, validVersion, 8);  // bytes[10..17] = validVersion[0..7], BadCrc fires at byte 17 -> remaining == 8!
-    for (uint16_t i = 0; i < sizeof(outerWith8); ++i) {
+    for (size_t i = 0; i < sizeof(outerWith8); ++i) {
       const protocol::FrameResult r = resyncParser.feed(outerWith8[i], 100, &out);
       if (i + 1 < sizeof(outerWith8)) assert(r == protocol::FrameResult::None);
       else assert(r == protocol::FrameResult::BadCrc);

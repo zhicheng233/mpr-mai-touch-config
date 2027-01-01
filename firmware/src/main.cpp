@@ -168,8 +168,10 @@ uint8_t activeSlot = 0;
 bool conditioning = true;
 TouchState touchState;
 Compensation compensation;
+#ifdef ARDUINO
 uint32_t compensationSamples[touchmap::KeyCount] = {};
 uint8_t compensationCursor = 0;
+#endif
 uint8_t frameBuffer[RuntimeFrameLength] = {};
 uint8_t responseCache[RuntimeFrameLength] = {};
 uint16_t responseCacheLength = 0;
@@ -179,7 +181,9 @@ uint16_t cachedPayloadCrc = 0;
 bool responseCacheValid = false;
 bool cacheResponse = false;
 uint32_t lastConfigActivity = 0;
+#ifdef ARDUINO
 uint32_t lastWatchdogKickMs = 0;
+#endif
 uint32_t nextStreamFrame = 0;
 uint16_t streamRate = 0;
 // 录制掩码模式（协议 1.3）：0x91 可变长帧。旧工具发 2B STREAM_START 时全部置默认值，行为与 0x90 完全一致。
