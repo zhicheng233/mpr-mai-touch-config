@@ -182,6 +182,7 @@ public sealed class FirmwareFlasher
 
             // 板子可能上一轮已经进去了，先看一眼省一次多余复位
             bootPort = await Task.Run(() => findPort(BootloaderPid), cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (bootPort is not null)
             {
                 Say($"bootloader already present on {bootPort}");
@@ -222,6 +223,7 @@ public sealed class FirmwareFlasher
         (int ExitCode, string Output) result;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             result = await runProcess(bossac, bossacArgs, BossacTimeout, line => Say("  " + line), cancellationToken);
         }
         catch (TimeoutException)
@@ -259,11 +261,13 @@ public sealed class FirmwareFlasher
         {
             cancellationToken.ThrowIfCancellationRequested();
             var port = await Task.Run(() => findPort(pid), cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             if (port is not null) return port;
             var remainingMs = (int)Math.Ceiling((deadline - DateTime.UtcNow).TotalMilliseconds);
             if (remainingMs <= 0) break;
             await Task.Delay(Math.Min(250, remainingMs), cancellationToken);
         }
+        cancellationToken.ThrowIfCancellationRequested();
         return null;
     }
 
@@ -413,6 +417,7 @@ public sealed class FirmwareFlasher
         process.OutputDataReceived += (_, e) => AppendOutput(e.Data);
         process.ErrorDataReceived += (_, e) => AppendOutput(e.Data);
 
+        cancellationToken.ThrowIfCancellationRequested();
         process.Start();
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
