@@ -21,7 +21,7 @@ public sealed class TelemetryReportTests
         filteredValues[channel] = filtered;
         baselineValues[channel] = baseline;
         var bits = touched && keyIndex >= 0 ? 1UL << keyIndex : 0UL;
-        return new DebugFrame(timestamp, bits, filteredValues, baselineValues, new byte[4], 0);
+        return new DebugFrame(timestamp, bits, filteredValues, baselineValues, [7, 7, 7, 7], 0);
     }
 
     private static JsonObject Report(ConfigBlob config, TelemetryRequest request, params DebugFrame[] frames)
@@ -148,6 +148,63 @@ public sealed class TelemetryReportTests
         Assert.Equal("D6", report["focus"]!["key"]!.GetValue<string>());
         Assert.Equal(2, report["focus"]!["board"]!.GetValue<int>());
         Assert.Equal(3, report["focus"]!["channel"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void InvalidBoardSamplesDoNotPolluteTelemetryAndRecoveryContinues()
+    {
+        var good = Frame(0, 40, 300, 310);
+        good.Filtered[0] = 300;
+        good.Baseline[0] = 310;
+        var bad = Frame(10, 40, 0, 720, keyIndex: 0, touched: true) with { I2cErrors = 3 };
+        bad.ChipStatus[3] = 15;
+        bad.Filtered[0] = 200;
+        bad.Baseline[0] = 310;
+        var recovered = Frame(20, 40, 250, 310, keyIndex: 0, touched: true) with { I2cErrors = 3 };
+        recovered.ChipStatus[3] = 0x17;
+        recovered.Filtered[0] = 250;
+        recovered.Baseline[0] = 310;
+        var lastBad = Frame(30, 40, 1, 720, keyIndex: 0, touched: true) with { I2cErrors = 4 };
+        lastBad.ChipStatus[3] = 15;
+
+        var report = Report(ConfigBlob.Defaults(), new TelemetryRequest(30, 0, null, null), good, bad, recovered, lastBad);
+
+        Assert.Equal(4, report["frames"]!.GetValue<int>());
+        Assert.Equal(100d, report["rateHz"]!.GetValue<double>());
+        Assert.Equal(4, report["i2cErrors"]!.GetValue<int>());
+        Assert.Equal(15, report["chipStatus"]![3]!.GetValue<int>());
+        Assert.Equal(250, report["filtered"]![40]!.GetValue<int>());
+        Assert.Equal(310, report["baseline"]![40]!.GetValue<int>());
+        Assert.Equal(60, report["maxDrop"]![40]!.GetValue<int>());
+        Assert.Equal(110, report["maxDrop"]![0]!.GetValue<int>());
+        Assert.Equal(1, report["touchedFrames"]![40]!.GetValue<int>());
+        var touched = Assert.Single(report["touchedKeys"]!.AsArray());
+        Assert.Equal("A1", touched!["key"]!.GetValue<string>());
+        Assert.Equal(1, touched["frames"]!.GetValue<int>());
+        var series = report["focus"]!["series"]!.AsArray();
+        Assert.Equal(2, series.Count);
+        Assert.Equal(0, series[0]![0]!.GetValue<int>());
+        Assert.Equal(20, series[1]![0]!.GetValue<int>());
+    }
+
+    [Theory]
+    [InlineData(0, 310)]
+    [InlineData(1024, 310)]
+    [InlineData(300, 0)]
+    [InlineData(300, 1024)]
+    public void InvalidChannelValuesAreSkippedEvenOnHealthyBoard(ushort filtered, ushort baseline)
+    {
+        var report = Report(ConfigBlob.Defaults(), new TelemetryRequest(20, 0, null, null),
+            Frame(0, 40, 300, 310),
+            Frame(10, 40, filtered, baseline, keyIndex: 0, touched: true),
+            Frame(20, 40, 290, 310));
+
+        Assert.Equal(20, report["maxDrop"]![40]!.GetValue<int>());
+        Assert.Equal(0, report["touchedFrames"]![40]!.GetValue<int>());
+        Assert.Empty(report["touchedKeys"]!.AsArray());
+        var series = report["focus"]!["series"]!.AsArray();
+        Assert.Equal(2, series.Count);
+        Assert.Equal(20, series[1]![0]!.GetValue<int>());
     }
 
     [Fact]

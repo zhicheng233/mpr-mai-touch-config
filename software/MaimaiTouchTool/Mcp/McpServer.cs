@@ -37,14 +37,12 @@ public sealed class McpServer(McpToolHost host)
         var method = TryReadString(request["method"]);
         if (method is null)
         {
-            return hasId
-                ? new JsonObject
-                {
-                    ["jsonrpc"] = "2.0",
-                    ["id"] = id,
-                    ["error"] = new JsonObject { ["code"] = -32600, ["message"] = "invalid request: missing string method" },
-                }
-                : null;
+            return new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = id,
+                ["error"] = new JsonObject { ["code"] = -32600, ["message"] = "invalid request: missing string method" },
+            };
         }
 
         switch (method)
