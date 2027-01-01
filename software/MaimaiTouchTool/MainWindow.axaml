@@ -69,8 +69,8 @@
         <Border Classes="panel">
           <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,*" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="10">
             <TextBlock VerticalAlignment="Center" Text="{DynamicResource Config.SerialPort}"/>
-            <ComboBox Grid.Column="1" ItemsSource="{Binding Ports}" SelectedItem="{Binding SelectedPort}" IsEnabled="{Binding !IsConnected}"/>
-            <Button Grid.Column="2" Command="{Binding RefreshPortsCommand}" Content="{DynamicResource Config.RefreshPorts}" ToolTip.Tip="{DynamicResource Config.RefreshPortsTip}" IsEnabled="{Binding !IsConnected}"/>
+            <ComboBox Grid.Column="1" ItemsSource="{Binding Ports}" SelectedItem="{Binding SelectedPort}" IsEnabled="{Binding CanSelectPort}"/>
+            <Button Grid.Column="2" Command="{Binding RefreshPortsCommand}" Content="{DynamicResource Config.RefreshPorts}" ToolTip.Tip="{DynamicResource Config.RefreshPortsTip}" IsEnabled="{Binding CanSelectPort}"/>
             <Button Grid.Column="3" Classes="primary" Command="{Binding ConnectCommand}" Content="{DynamicResource Config.Connect}" IsVisible="{Binding !IsConnected}"/>
             <Button Grid.Column="3" Command="{Binding DisconnectCommand}" Content="{DynamicResource Config.Disconnect}" IsVisible="{Binding IsConnected}"/>
             <Button Grid.Column="4" HorizontalAlignment="Left" Command="{Binding CancelConnectCommand}" Content="{DynamicResource Config.CancelConnect}" IsVisible="{Binding IsConnecting}"/>

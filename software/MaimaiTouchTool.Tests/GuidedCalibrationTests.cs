@@ -19,6 +19,137 @@ public sealed class GuidedCalibrationTests
     private static int Threshold(ConfigBlob config, int key) => config.Boards[KeyMapping.BoardOf(config.Mapping[key])].BaseThreshold
         + config.Boards[KeyMapping.BoardOf(config.Mapping[key])].SensOffset + config.ElectrodeOffsets[key];
 
+    private sealed class ReadbackFaultStream(string fault) : IByteStream
+    {
+        private readonly FakeSerialEndpoint inner = new();
+        private bool calibrated;
+        public TaskCompletionSource ReadbackStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task OpenAsync(CancellationToken token) => inner.OpenAsync(token);
+        public Task CloseAsync(CancellationToken token) => inner.CloseAsync(token);
+        public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token) => inner.ReadAsync(buffer, token);
+        public void Abort() => inner.Abort();
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+        public async ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken token)
+        {
+            var frame = ProtocolFrame.Decode(bytes.ToArray());
+            if (frame.Type == (byte)ProtocolConstants.FrameType.Calibrate) calibrated = true;
+            if (calibrated && frame.Type == (byte)ProtocolConstants.FrameType.GetConfig)
+            {
+                ReadbackStarted.TrySetResult();
+                if (fault == "cancel") { await Task.Delay(Timeout.Infinite, token); return; }
+                if (fault == "disconnect") { inner.Disconnect(); return; }
+                inner.InjectResponse(new ProtocolFrame((byte)ProtocolConstants.FrameType.Ack, frame.Sequence, []));
+                return;
+            }
+            await inner.WriteAsync(bytes, token);
+        }
+    }
+
+    [Theory]
+    [InlineData("failure")]
+    [InlineData("cancel")]
+    [InlineData("disconnect")]
+    public async Task CalibrationReadbackDoesNotReportSuccessWhenItFails(string fault)
+    {
+        var stream = new ReadbackFaultStream(fault);
+        await using var vm = new MainViewModel(_ => { var transport = new SerialTransport(stream); return (transport, transport); });
+        vm.SelectedPort = "COM_CAL_READBACK_" + Guid.NewGuid().ToString("N");
+        await vm.RunConnectForTestAsync();
+        using var cancellation = new CancellationTokenSource();
+        var calibration = vm.McpCalibrateAsync(vm.EventClient!, cancellation.Token);
+        await stream.ReadbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        if (fault == "cancel") cancellation.Cancel();
+        var error = await Record.ExceptionAsync(() => calibration.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.NotNull(error);
+        Assert.IsNotType<TimeoutException>(error);
+        if (fault == "cancel") Assert.IsAssignableFrom<OperationCanceledException>(error);
+        Assert.Equal(fault == "failure", vm.IsConnected);
+        Assert.False(vm.HasCalibrationResult);
+    }
+
+    [Fact]
+    public async Task SaveUsesConnectedPortRatherThanNextSelection()
+    {
+        var originalPort = "TEST_" + Guid.NewGuid().ToString("N");
+        var nextPort = "TEST_" + Guid.NewGuid().ToString("N");
+        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MaimaiTouchTool");
+        var originalPath = Path.Combine(directory, "endpoint_" + originalPort + ".json");
+        var nextPath = Path.Combine(directory, "endpoint_" + nextPort + ".json");
+        try
+        {
+            var endpoint = new FakeSerialEndpoint();
+            await using var vm = new MainViewModel(_ => { var transport = new SerialTransport(endpoint); return (transport, transport); });
+            vm.SelectedPort = originalPort;
+            await vm.RunConnectForTestAsync();
+            vm.SelectedPort = nextPort;
+            await vm.RunSaveForTestAsync();
+            var document = await ConfigJsonStore.LoadAsync(originalPath);
+            Assert.Equal(originalPort, document.Device.Endpoint);
+            Assert.False(File.Exists(nextPath));
+            Assert.Equal(originalPort, new GuiSession(vm).PortName);
+        }
+        finally { File.Delete(originalPath); File.Delete(nextPath); }
+    }
+
+    [Fact]
+    public async Task FaultedVerificationRetainsChangedPreferenceAndRestoresTrial()
+    {
+        var endpoint = new FakeSerialEndpoint();
+        await using var vm = new MainViewModel(_ => { var transport = new SerialTransport(endpoint); return (transport, transport); });
+        vm.SelectedPort = "COM_GUIDED_FAULT_TEST";
+        await vm.RunConnectForTestAsync();
+        foreach (var board in vm.GuidedBoardChoices) board.Selected = board.Board == 0;
+        var original = endpoint.AppliedConfig;
+        var keys = Enumerable.Range(0, 34).Where(k => KeyMapping.BoardOf(original.Mapping[k]) == 0).ToArray();
+        await vm.RunStartGuidedForTestAsync();
+        await endpoint.StreamStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        uint time = 0;
+        FeedMeasurement(vm, original, keys, ref time, repeats: 5, drop: 200);
+        await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+        await vm.RunVerifyGuidedForTestAsync();
+        await WaitFor(() => endpoint.IsStreaming);
+        vm.SetKeyTriggerPercent(keys[0], 25);
+        var filtered = Enumerable.Repeat((ushort)400, 48).ToArray();
+        vm.PushGuidedFrameForTest(new DebugFrame(10, 0, filtered, filtered, [7, 7, 7, 7], 0));
+        vm.PushGuidedFrameForTest(new DebugFrame(6011, 0, filtered, filtered, [7, 7, 7, 7], 0));
+        await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+        Assert.Equal(original.Encode(), endpoint.AppliedConfig.Encode());
+        Assert.Equal(25, vm.GuidedKeys[0].TriggerPercent);
+        Assert.Equal(GuidedCalibrationAlgorithm.RoundToQuantum(50), vm.GuidedKeys[0].Outcome.KeyThreshold);
+        Assert.False(vm.ApplyGuidedResultCommand.CanExecute(null));
+    }
+    [Fact]
+    public async Task LostVerificationTransportKeepsTrialPendingAndRequiresOriginalPort()
+    {
+        var endpoint = new FakeSerialEndpoint();
+        await using var vm = new MainViewModel(_ => { var transport = new SerialTransport(endpoint); return (transport, transport); });
+        vm.SelectedPort = "COM_PENDING_ORIGINAL";
+        await vm.RunConnectForTestAsync();
+        foreach (var board in vm.GuidedBoardChoices) board.Selected = board.Board == 0;
+        var original = endpoint.AppliedConfig;
+        var keys = Enumerable.Range(0, 34).Where(k => KeyMapping.BoardOf(original.Mapping[k]) == 0).ToArray();
+        await vm.RunStartGuidedForTestAsync();
+        await endpoint.StreamStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        uint time = 0;
+        FeedMeasurement(vm, original, keys, ref time, repeats: 5, drop: 200);
+        await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+        await vm.RunVerifyGuidedForTestAsync();
+        await WaitFor(() => endpoint.IsStreaming);
+        endpoint.Disconnect();
+        await vm.RunCancelGuidedForTestAsync();
+        Assert.False(vm.IsConnected);
+        Assert.True(vm.IsGuidedLocked);
+        Assert.False(vm.ApplyGuidedResultCommand.CanExecute(null));
+        Assert.False(vm.SaveCommand.CanExecute(null));
+        Assert.Contains(Localizer.Instance["Guided.RestorePending"], vm.StatusMessage);
+        vm.SelectedPort = "COM_PENDING_OTHER";
+        await vm.RunConnectForTestAsync();
+        Assert.False(vm.IsConnected);
+        Assert.True(vm.IsGuidedLocked);
+        Assert.Equal(Localizer.Instance["Guided.ReconnectOriginal"], vm.StatusMessage);
+    }
+
+
     [Fact]
     public void CompleteBoardUsesEachKeysOwnSignalAndPreservesOtherBoards()
     {
@@ -257,8 +388,8 @@ public sealed class GuidedCalibrationTests
     }
 
     [Theory]
-    [InlineData(1, 0)]
-    [InlineData(4, 0)]
+    [InlineData(1, 1)]
+    [InlineData(4, 1)]
     [InlineData(5, 1)]
     [InlineData(8, 1)]
     [InlineData(12, 2)]
@@ -679,6 +810,34 @@ public sealed class GuidedCalibrationTests
         Assert.False(vm.IsGuidedLocked);
         Assert.True(vm.SaveCommand.CanExecute(null));
         Assert.DoesNotContain(endpoint.Requests, r => r.Type == (byte)ProtocolConstants.FrameType.SaveConfig);
+    }
+
+    [Fact]
+    public async Task ChangingPreferenceDuringVerificationRequiresAnotherTrialAndPreservesRollbackPort()
+    {
+        var endpoint = new FakeSerialEndpoint();
+        await using var vm = new MainViewModel(_ => { var transport = new SerialTransport(endpoint); return (transport, transport); });
+        vm.SelectedPort = "COM_GUIDED_PREF_TEST";
+        await vm.RunConnectForTestAsync();
+        foreach (var board in vm.GuidedBoardChoices) board.Selected = board.Board == 0;
+        var original = endpoint.AppliedConfig;
+        var keys = Enumerable.Range(0, 34).Where(k => KeyMapping.BoardOf(original.Mapping[k]) == 0).ToArray();
+        await vm.RunStartGuidedForTestAsync();
+        await endpoint.StreamStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        uint time = 0;
+        FeedMeasurement(vm, original, keys, ref time, repeats: 5, drop: 200);
+        await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+        vm.SelectedPort = "COM_NEXT";
+        await vm.RunVerifyGuidedForTestAsync();
+        vm.GuidedTriggerPercent = 90;
+        time = 0;
+        FeedMeasurement(vm, original, keys, ref time, repeats: 8, drop: 200);
+        await WaitFor(() => !vm.IsGuidedRunning && !vm.IsBusy);
+        Assert.False(vm.ApplyGuidedResultCommand.CanExecute(null));
+        Assert.Equal(90, vm.GuidedTriggerPercent);
+        await vm.RunDiscardGuidedForTestAsync();
+        Assert.Equal(original.Encode(), endpoint.AppliedConfig.Encode());
+        Assert.Equal(90, vm.GuidedTriggerPercent);
     }
 
     [Fact]

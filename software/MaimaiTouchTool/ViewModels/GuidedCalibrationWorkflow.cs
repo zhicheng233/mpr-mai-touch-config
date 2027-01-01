@@ -94,7 +94,9 @@ public sealed partial class MainViewModel
                     throw new InvalidOperationException(target.Label + ": " + Localizer.Instance["Guided.UnsafeRelease"]);
             }
             guidedTrial = new GuidedCalibrationTrial(guidedSource, workflow);
-            guidedTrialPort = SelectedPort;
+            guidedTrialPort = sessionPort;
+            guidedTrialCandidate = candidate;
+            guidedTrialPreferenceVersion = guidedPreferenceVersion;
             applied = await guidedTrial.ApplyAsync(candidate);
             UpdateGuidedEditor();
             var verifyTargets = guidedScope.Where(t => keys.Contains(t.KeyIndex)).ToList();
@@ -151,6 +153,7 @@ public sealed partial class MainViewModel
             applied = await guidedTrial.RestoreAsync(timeout.Token);
             guidedTrial = null;
             guidedTrialPort = null;
+            guidedTrialCandidate = null;
             guidedVerification = null;
             UpdateGuidedEditor();
             RefreshCommands();
@@ -159,6 +162,7 @@ public sealed partial class MainViewModel
         catch (Exception ex)
         {
             ReportCommandFailure(Localizer.Instance["Guided.RestoreFailed"], ex);
+            if (!IsConnected) StatusMessage += " " + Localizer.Instance["Guided.RestorePending"];
             RefreshCommands();
             return false;
         }
@@ -184,6 +188,7 @@ public sealed partial class MainViewModel
         {
             guidedSession = null;
             await EndGuidedStreamAsync();
+            if (guidedResult is not null) RecomputeGuidedResult();
             if (guidedTrial is not null && !await RestoreGuidedTrialAsync()) return;
             guidedVerifying = false;
             guidedVerification = null;
