@@ -261,6 +261,9 @@ static void checkProtocolBoundaries() {
     const protocol::FrameResult result = parser.feed(badCrc[i], 400 + i, &decoded);
     if (i + 1 == length) assert(result == protocol::FrameResult::BadCrc);
   }
+  while (parser.hasPending()) {
+    assert(parser.pollPending(500, &decoded) != protocol::FrameResult::Complete);
+  }
   for (uint16_t i = 0; i < length; ++i) {
     const protocol::FrameResult result = parser.feed(frame[i], 500 + i, &decoded);
     if (i + 1 == length) assert(result == protocol::FrameResult::Complete);
@@ -855,7 +858,9 @@ int main() {
       if (i + 1 < sizeof(outerWith8)) assert(r == protocol::FrameResult::None);
       else assert(r == protocol::FrameResult::BadCrc);
     }
-    // 此时 validVersion[0..7] 已被重放并解析出 expectedLength_=10；继续喂入最后 2 字节 CRC 必须立即 Complete！
+    while (resyncParser.hasPending()) {
+      assert(resyncParser.pollPending(100, &out) == protocol::FrameResult::None);
+    }
     assert(resyncParser.feed(validVersion[8], 101, &out) == protocol::FrameResult::None);
     assert(resyncParser.feed(validVersion[9], 101, &out) == protocol::FrameResult::Complete);
     assert(out.type == protocol::TypeVersion && out.sequence == 0x2211);
@@ -868,6 +873,9 @@ int main() {
     for (uint16_t i = 0; i < sizeof(outerWith9); ++i) {
       const protocol::FrameResult r = resyncParser.feed(outerWith9[i], 200, &out);
       if (i + 1 == sizeof(outerWith9)) assert(r == protocol::FrameResult::BadCrc);
+    }
+    while (resyncParser.hasPending()) {
+      assert(resyncParser.pollPending(200, &out) == protocol::FrameResult::None);
     }
     assert(resyncParser.feed(validVersion[9], 201, &out) == protocol::FrameResult::Complete);
     assert(out.type == protocol::TypeVersion && out.sequence == 0x2211);
@@ -888,12 +896,18 @@ int main() {
     }
     // 无需再从串口收到任何新字节，pollPending 即可依次吐出内嵌的两帧完整合法请求！
     assert(resyncParser.hasPending());
-    assert(resyncParser.pollPending(300, &out) == protocol::FrameResult::Complete);
-    assert(out.type == protocol::TypeGetConfig && out.sequence == 0x55AA);
-    assert(resyncParser.hasPending());
-    assert(resyncParser.pollPending(300, &out) == protocol::FrameResult::Complete);
-    assert(out.type == protocol::TypeVersion && out.sequence == 0x2211);
-    assert(!resyncParser.hasPending());
+    uint8_t recovered = 0;
+    while (resyncParser.hasPending()) {
+      const protocol::FrameResult result = resyncParser.pollPending(300, &out);
+      if (result == protocol::FrameResult::Complete) {
+        if (recovered == 0) assert(out.type == protocol::TypeGetConfig && out.sequence == 0x55AA);
+        else if (recovered == 1) assert(out.type == protocol::TypeVersion && out.sequence == 0x2211);
+        ++recovered;
+      } else {
+        assert(result == protocol::FrameResult::None);
+      }
+    }
+    assert(recovered == 2);
   }
 
   // [PROTO-P0-6] LegacyCommandParser 与 GAME 模式双解析器协同（{LAk\xAA}、{LAk\x7B}、粘连恢复、帧隔离）。
@@ -963,7 +977,7 @@ int main() {
     assert(lastLegacy[3] == 'k' && lastLegacy[4] == 0xAA && lastLegacy[5] == '}');
 
     const uint8_t syncInsideLegacy[] = {'{', 0xAA, 0x55, 'k', 0x10, '}'};
-    // 注：0xAA 0x55 'k' 0x10 '}' 共 5 字节（length_=5 < 8），若后续紧跟游戏串口帧或超时 expire(260) 会完整回放：
+    // 匹配帧头后超时丢弃帧字节，不回放给 legacy 解析器。
     fp.expire(300);
     {
       uint8_t rb = 0;
@@ -979,13 +993,12 @@ int main() {
         if (lp.feed(rb, lastLegacy)) ++legacyHits;
       }
     }
-    assert(legacyHits == 2 && lastLegacy[1] == 0xAA && lastLegacy[2] == 0x55 &&
-           lastLegacy[3] == 'k' && lastLegacy[4] == 0x10);
+    assert(legacyHits == 1);
 
-    // 杂散 0xAA 0x55 紧贴在 {xxAx} 之前（共 8 字节，在第 8 字节 '}' 处立即触发 BadVersion 并完整回放 6B {xxAx}）
+    // 已识别 AA 55 后，坏帧内容不能回放为 legacy 命令。
     const uint8_t straySyncBeforeStat[] = {0xAA, 0x55, '{', 'x', 'x', 'A', 'x', '}'};
     feedGameStream(straySyncBeforeStat, sizeof(straySyncBeforeStat), 700);
-    assert(legacyHits == 3 && lastLegacy[3] == 'A');
+    assert(legacyHits == 1);
 
     // 合法新协议帧 payload 内含 "{xxEx}" 字节串时，绝不能泄露进 LegacyCommandParser！
     config::Config trickyCfg = config::defaults();
@@ -1004,14 +1017,15 @@ int main() {
     assert(protocol::encodeFrame(protocol::TypeSetConfig, 9, trickyBlob, sizeof(trickyBlob),
                                  validSetFrame, sizeof(validSetFrame), &validSetLen));
     feedGameStream(validSetFrame, validSetLen, 800);
-    assert(frameHits == 1 && legacyHits == 3);  // legacyHits 未增加！
+    assert(frameHits == 1 && legacyHits == 1);
   }
 
   // [FW-P0-2 & FW-P0-5a] MPR121 OVCF/ECR 自愈、1-3 帧去抖、多板降级、chip_status bit3、filtered>1023 拒绝与 ExRTH>=1 钳位。
   {
     // 1. ExRTH >= 1 钳位（当 ExTTH >= 2 时保证 1 <= ExRTH < ExTTH）
     uint8_t hwT = 0, hwR = 0;
-    assert(mpr121_validation::toHardwareThresholds(4, 4, &hwT, &hwR) && hwT == 1 && hwR == 0);
+    for (uint16_t delta = 1; delta <= 4; ++delta)
+      assert(mpr121_validation::toHardwareThresholds(delta, 4, &hwT, &hwR) && hwT == 2 && hwR == 1);
     assert(mpr121_validation::toHardwareThresholds(5, 4, &hwT, &hwR) && hwT == 2 && hwR == 1);
     assert(mpr121_validation::toHardwareThresholds(5, 8, &hwT, &hwR) && hwT == 2 && hwR == 1);
     assert(mpr121_validation::toHardwareThresholds(8, 1, &hwT, &hwR) && hwT == 2 && hwR == 1);
@@ -1051,9 +1065,12 @@ int main() {
     const uint16_t errorsBeforeOvcf = mpr.i2cErrors();
     mpr.setHostRegister(2, 0x5E, 0x00);          // OVCF 锁死停机态
     mpr.setHostTouchStatusRaw(2, 0x8005U);       // bit15=OVCF, ch0 & ch2 按下
-    assert(mpr.touched(2) == 0x0005U);           // 掩掉高 4 位，不把 OVCF 泄漏为伪通道
+    assert(mpr.touched(2) == 0);
     assert(mpr.i2cErrors() == errorsBeforeOvcf + 1);
     assert(mpr.hostRegister(2, 0x5E) == 0x8C);   // 已自动重跑 configureHardware + applyBoardConfig
+    mpr.setHostTouchStatusRaw(2, 0x8005U);
+    uint16_t invalidTouch = 123;
+    assert(!mpr.readTouchStatus(2, &invalidTouch));
 
     // 4. touched() 瞬时 I2C 失败去抖：1-3 次保持，>=4 次归零
     mpr.setHostTouchStatusRaw(0, 0x0012U);
@@ -1094,10 +1111,83 @@ int main() {
     const bool allBoardsEnabled[touchmap::BoardCount] = {true, true, true, true};
     mpr.setHostSample(2, 5, 2047, 720);
     mpr.snapshotPartial(snapF, snapB, snapS, true, true, allBoardsEnabled);
-    assert(snapF[2 * 12 + 5] == 0 && (snapS[2] & 0x08) == 0x08);
+    assert(snapF[2 * 12 + 5] == 0 && snapB[2 * 12 + 5] == 0 && (snapS[2] & 0x08) == 0x08);
     mpr.setHostSample(2, 5, 500, 720);
     mpr.snapshotPartial(snapF, snapB, snapS, true, true, allBoardsEnabled);
     assert((snapS[2] & 0x08) == 0);
+  }
+  {
+    Mpr121Hardware mpr;
+    const config::Config oldConfig = config::defaults();
+    assert(mpr.begin() && mpr.startAll(oldConfig));
+    const uint8_t oldThreshold = mpr.hostRegister(0, 0x41);
+    const uint8_t oldThreshold1 = mpr.hostRegister(1, 0x41);
+    const uint8_t oldThreshold3 = mpr.hostRegister(3, 0x41);
+    config::Config changed = oldConfig;
+    for (uint8_t board = 0; board < touchmap::BoardCount; ++board)
+      changed.boards[board].baseThreshold = 40;
+    mpr.failHostRegisterAccess(1, 0x41, true, 2);
+    assert(!mpr.applyConfig(changed));
+    assert(mpr.hostRegister(0, 0x41) == oldThreshold);
+    assert(!mpr.boardInitialized(1));
+    mpr.setHostSample(1, 0, 500, 720);
+    mpr.setHostTouchStatusRaw(1, 1);
+    uint16_t f = 0, b = 0, touch = 0;
+    assert(!mpr.readSignal(1, 0, &f, &b));
+    assert(!mpr.readTouchStatus(1, &touch) && mpr.touched(1) == 0);
+    assert(mpr.filtered(1, 0) == 0 && mpr.baseline(1, 0) == 0);
+    mpr.pollHealth(0);
+    mpr.pollHealth(250);
+    assert(mpr.boardInitialized(1));
+    assert(mpr.hostRegister(1, 0x41) == oldThreshold1);
+
+    mpr.setHostBoardPresent(3, false);
+    assert(!mpr.applyConfig(changed));
+    assert(mpr.hostRegister(0, 0x41) == oldThreshold);
+    mpr.setHostBoardPresent(3, true);
+    mpr.pollHealth(500);
+    mpr.pollHealth(750);
+    assert(mpr.boardInitialized(3));
+    assert(mpr.hostRegister(3, 0x41) == oldThreshold3);
+
+    mpr.setHostRegister(0, 0x7B, 0);
+    mpr.setHostRegister(0, 0x2D, 0);
+    mpr.setHostRegister(0, 0x5E, 0);
+    assert(mpr.startAll(oldConfig));
+    assert(mpr.hostRegister(0, 0x7B) == 0x0B && mpr.hostRegister(0, 0x2D) == 0x0E);
+
+    uint16_t fs[touchmap::ChannelCount] = {}, bs[touchmap::ChannelCount] = {};
+    uint8_t status[touchmap::BoardCount] = {};
+    const bool all[touchmap::BoardCount] = {true, true, true, true};
+    mpr.recordI2cError(0);
+    const uint16_t errors = mpr.i2cErrors();
+    mpr.clearI2cErrorSnapshot();
+    mpr.snapshotPartial(fs, bs, status, true, true, all);
+    assert(mpr.i2cErrors() == errors && !(status[0] & 8));
+    mpr.setHostSample(0, 0, 500, 720);
+    mpr.failHostRegisterAccess(0, 0x1E, false, 1);
+    mpr.snapshotPartial(fs, bs, status, true, true, all);
+    assert(fs[0] == 0 && bs[0] == 0 && (status[0] & 8));
+    mpr.failHostRegisterAccess(0, 0x04, false, 1);
+    mpr.snapshotPartial(fs, bs, status, true, true, all);
+    assert(fs[0] == 0 && bs[0] == 0 && (status[0] & 8));
+    mpr.failHostRegisterAccess(0, 0x04, false, 1);
+    mpr.snapshotPartial(fs, bs, status, true, false, all);
+    assert(fs[0] == 0 && bs[0] == 0 && (status[0] & 8));
+    mpr.failHostRegisterAccess(0, 0x04, false, 1);
+    mpr.snapshotPartial(fs, bs, status, false, true, all);
+    assert(bs[0] == 720 && fs[0] == 0);
+    mpr.failHostRegisterAccess(0, 0x04, false, 0);
+
+    const bool mask[touchmap::BoardCount] = {false, true, true, true};
+    mpr.setHostRegister(0, 0x5E, 0);
+    mpr.pollHealth(1000, mask);
+    assert(mpr.hostRegister(0, 0x5E) == 0);
+    mpr.pollHealth(1250);
+    mpr.pollHealth(1500);
+    mpr.pollHealth(1750);
+    mpr.pollHealth(2000);
+    assert(mpr.hostRegister(0, 0x5E) == 0x8C);
   }
 
   // [FW-P0-5a] compensation.cpp:60 释放平台死区修复（releaseFloor <= floor < original 时也能正常学习解卡）。

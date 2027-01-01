@@ -78,10 +78,10 @@ class FrameParser {
   // 当一次错误帧内部已内嵌另一帧的完整尾字节时，hasPending() 为 true，调用 pollPending() 逐帧取出。
   bool hasPending() const { return replayHead_ < replayEnd_; }
   FrameResult pollPending(uint32_t nowMs, Frame* output);
-  // 超时淘汰暂存半包字节（将其送入 rejected 队列供 GAME 模式回放）。
+  // Expire an incomplete candidate; only an unmatched sync prefix is legacy data.
   void expire(uint32_t nowMs);
   bool active() const { return active_; }
-  // 按原始到达顺序弹出未构成合法协议帧的字节（GAME 模式下用于无损回放进 LegacyCommandParser）。
+  // Bytes not belonging to a confirmed framed candidate, in arrival order.
   bool popRejected(uint8_t* byte);
   void clearRejected();
 
@@ -91,9 +91,7 @@ class FrameParser {
 
   void resetCandidate();
   void pushRejected(uint8_t byte);
-  bool willEmitResult(uint8_t nextByte) const;
   void resyncFromError(uint16_t failedLength, uint32_t nowMs);
-  void drainReplayNonEmitting(uint32_t nowMs);
   FrameResult stepOne(uint8_t byte, uint32_t nowMs, Frame* output);
 
   uint8_t buffer_[MaxFrameLength] = {};
@@ -101,6 +99,8 @@ class FrameParser {
   uint16_t expectedLength_ = 0;
   uint32_t lastByteMs_ = 0;
   bool active_ = false;
+  bool replaying_ = false;
+  bool candidateReplayed_ = false;
 
   uint8_t replay_[ReplayCapacity] = {};
   uint16_t replayHead_ = 0;

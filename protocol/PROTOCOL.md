@@ -98,6 +98,12 @@ bytes, and never use the peer-provided length as an unbounded write size.
 - CRC failures and malformed frames are silent in GAME mode so they cannot
   disturb legacy game output. CONFIG-mode framing errors use the
   `ERROR(BAD_FRAME)` response defined above.
+- Once `0xAA 0x55` identifies a framed candidate, rejected header/payload bytes
+  are never interpreted as legacy game commands, including after CRC failure
+  or inter-byte timeout. Nested framed sync prefixes may still be recovered.
+  Bytes outside a recognized framed candidate remain eligible for the legacy
+  parser in GAME mode only. A completed frame is dispatched before trailing
+  bytes so ENTER_CFG and EXIT_CFG take effect at the frame boundary.
 
 ## 3. Modes and ownership
 
@@ -460,14 +466,17 @@ absolute_touch_limit = clamp(baseline10 - touch_delta, 0, 1023)
 absolute_release_limit = clamp(baseline10 - release_delta, 0, 1023)
 ```
 
-`hysteresis[b]` is a firmware calibration/runtime constant, not a wire field;
-its minimum, default, and conversion to MPR121 8-bit hardware thresholds are
-implementation validation items. A firmware implementation must publish those
-values before hardware acceptance and must saturate all MPR121 register writes
-to the device's legal 8-bit range. The 10-bit filtered value and 10-bit
-baseline scale are used for software decisions; `baselineData()` is an 8-bit
-register value left-shifted by two and therefore has four filtered-count
-quantization.
+`hysteresis[b]` is fixed at four filtered counts. Hardware touch thresholds
+are `max(2, ceil(touch_delta / 4))`; hardware release thresholds are
+`clamp(ceil(release_delta / 4), 1, hardware_touch - 1)`. The minimum register
+pair is therefore `2/1`, including configurations whose software delta is
+only `1..4`. A zero release threshold is not used: the MPR121 requires the
+measured difference to fall strictly below that register to release.
+The effective hardware thresholds in filtered-count units are the register
+values multiplied by four; diagnostics must not confuse the requested software
+delta with that quantized hardware value. Unrepresentable hardware thresholds
+are rejected before register writes. `baselineData()` is an 8-bit register
+value left-shifted by two and therefore has four filtered-count quantization.
 
 All 48 channels (four chips, ports 0..11) are enabled for sampling, baseline
 tracking, calibration, and debug diagnostics. Only the 34 channels named by

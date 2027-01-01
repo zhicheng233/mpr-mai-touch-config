@@ -109,8 +109,9 @@ public sealed class SignalChartModel : NotifyModel
         var threshold = frame.Thresholds[SelectedKeyIndex];
         var candidate = frame.Candidates[SelectedKeyIndex] * 4;
         var active = (frame.ActiveBits & (1UL << SelectedKeyIndex)) != 0;
-        return new(frame.Time, filtered, baseline, active ? candidate : (threshold + 3) / 4 * 4,
-            active ? candidate - 4 : GuidedCalibrationAlgorithm.HardwareReleaseThreshold(threshold) * 4,
+        var hardware = HardwareThresholds.FromSoftwareDelta(threshold);
+        return new(frame.Time, filtered, baseline, active ? candidate : hardware.Touch * HardwareThresholds.Scale,
+            active ? candidate - 4 : hardware.Release * HardwareThresholds.Scale,
             (frame.Bits & (1UL << SelectedKeyIndex)) != 0, valid,
             previous is { Valid: true } && valid && frame.Time - previous.TimeMs <= 250)
         {
